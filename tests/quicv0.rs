@@ -1,0 +1,339 @@
+// Copyright Octelium Labs, LLC. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+mod common;
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use quinn::crypto::rustls::QuicServerConfig;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio::sync::mpsc;
+
+use common::*;
+use octelium::abi::*;
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+const ACCESS_TOKEN: &str = "valid-access-token";
+
+// Gateway emulates the QUICv0 server of the Octelium Gateway agent.
+struct Gateway {
+    endpoint: quinn::Endpoint,
+    addr: SocketAddr,
+    pkt_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    conn: Arc<Mutex<Option<quinn::Connection>>>,
+    connections: Arc<AtomicU64>,
+    tokens: Arc<Mutex<Vec<String>>>,
+}
+
+fn get_server_config() -> quinn::ServerConfig {
+    let cert = rcgen::generate_simple_self_signed(vec!["gw.example.com".to_string()]).unwrap();
+    let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
+
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der], key)
+    .unwrap();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+
+    quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()))
+}
+
+fn decode_init_request(payload: &[u8]) -> Option<String> {
+    if payload.first() != Some(&0x0a) {
+        return None;
+    }
+
+    let mut len = 0usize;
+    let mut i = 1;
+    loop {
+        let b = *payload.get(i)?;
+        len |= ((b & 0x7f) as usize) << (7 * (i - 1));
+        i += 1;
+        if b < 0x80 {
+            break;
+        }
+    }
+
+    String::from_utf8(payload.get(i..i + len)?.to_vec()).ok()
+}
+
+async fn handle_conn(
+    incoming: quinn::Incoming,
+    pkt_tx: mpsc::UnboundedSender<Vec<u8>>,
+    cur: Arc<Mutex<Option<quinn::Connection>>>,
+    tokens: Arc<Mutex<Vec<String>>>,
+) -> Option<()> {
+    let conn = incoming.await.ok()?;
+    let (mut send, mut recv) = conn.accept_bi().await.ok()?;
+
+    let mut hdr = [0u8; 8];
+    recv.read_exact(&mut hdr).await.ok()?;
+    let size = u32::from_be_bytes(hdr[0..4].try_into().unwrap()) as usize;
+    let typ = u32::from_be_bytes(hdr[4..8].try_into().unwrap());
+    assert_eq!(typ, 1);
+    assert!(size > 0 && size <= 4096);
+
+    let mut payload = vec![0u8; size];
+    recv.read_exact(&mut payload).await.ok()?;
+
+    let token = decode_init_request(&payload)?;
+    tokens.lock().unwrap().push(token.clone());
+
+    if token != ACCESS_TOKEN {
+        conn.close(8u32.into(), b"");
+        return None;
+    }
+
+    send.write_all(&[0, 0, 0, 2, 0, 0, 0, 1, 0x08, 0x01])
+        .await
+        .ok()?;
+
+    *cur.lock().unwrap() = Some(conn.clone());
+
+    loop {
+        let pkt = conn.read_datagram().await.ok()?;
+        let _ = pkt_tx.send(pkt.to_vec());
+    }
+}
+
+fn new_gateway(rt: &tokio::runtime::Runtime) -> Gateway {
+    let _guard = rt.enter();
+
+    let endpoint =
+        quinn::Endpoint::server(get_server_config(), "127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = endpoint.local_addr().unwrap();
+
+    let (pkt_tx, pkt_rx) = mpsc::unbounded_channel();
+    let conn = Arc::new(Mutex::new(None));
+    let connections = Arc::new(AtomicU64::new(0));
+    let tokens = Arc::new(Mutex::new(Vec::new()));
+
+    rt.spawn({
+        let endpoint = endpoint.clone();
+        let conn = conn.clone();
+        let connections = connections.clone();
+        let tokens = tokens.clone();
+        async move {
+            while let Some(incoming) = endpoint.accept().await {
+                connections.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(handle_conn(
+                    incoming,
+                    pkt_tx.clone(),
+                    conn.clone(),
+                    tokens.clone(),
+                ));
+            }
+        }
+    });
+
+    Gateway {
+        endpoint,
+        addr,
+        pkt_rx,
+        conn,
+        connections,
+        tokens,
+    }
+}
+
+fn get_gateway_spec(id: &str, gw: &Gateway, cidrs: &[&str]) -> GatewaySpec {
+    GatewaySpec {
+        id: id.to_string(),
+        hostname: String::new(),
+        addresses: vec![gw.addr.ip().to_string()],
+        cidrs: cidrs.iter().map(|s| s.to_string()).collect(),
+        wireguard: None,
+        quicv0: Some(gw.addr.port() as i32),
+    }
+}
+
+fn check_exchange(
+    rt: &tokio::runtime::Runtime,
+    tun: &TunPair,
+    gw: &mut Gateway,
+    dst: [u8; 4],
+    payload: &[u8],
+) {
+    let pkt = get_ipv4_udp_packet([10, 200, 0, 2], dst, payload);
+
+    let ok = (0..20).any(|_| {
+        tun.send(&pkt);
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_millis(500), async {
+                while let Some(got) = gw.pkt_rx.recv().await {
+                    if got == pkt {
+                        return true;
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap_or(false)
+        })
+    });
+    assert!(ok, "Timed out waiting for the packet at the gw");
+
+    let pkt = get_ipv4_udp_packet(dst, [10, 200, 0, 2], payload);
+    let ok = (0..20).any(|_| {
+        let Some(conn) = gw.conn.lock().unwrap().clone() else {
+            std::thread::sleep(Duration::from_millis(500));
+            return false;
+        };
+        let _ = conn.send_datagram(pkt.clone().into());
+        tun.wait_recv(&pkt, Duration::from_millis(500))
+    });
+    assert!(ok, "Timed out waiting for the packet from the gw");
+}
+
+#[test]
+fn test_quicv0() {
+    // The test Gateways use self-signed certificates.
+    unsafe { std::env::set_var("OCTELIUM_INSECURE_TLS", "true") };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+
+    let mut gw1 = new_gateway(&rt);
+    let mut gw2 = new_gateway(&rt);
+
+    let host = TestHost::new();
+    *host.access_token.lock().unwrap() = ACCESS_TOKEN.to_string();
+
+    let tun = TunPair::new();
+    host.tun_fd.store(tun.fd(), Ordering::SeqCst);
+
+    let guard = host.new_tunnel();
+    let tunnel = guard.id();
+
+    let mut spec = get_config_spec(
+        OCTELIUM_TUNNEL_MODE_QUICV0,
+        vec![get_gateway_spec("gw-1", &gw1, &["10.100.1.0/24"])],
+    );
+    spec.key = None;
+    spec.l3_mode = OCTELIUM_L3_MODE_V4;
+
+    assert_eq!(spec.apply(tunnel), OCTELIUM_OK, "{}", get_last_error());
+
+    host.wait_state(OCTELIUM_STATE_CONNECTED, TIMEOUT);
+
+    let cfgs = host.wait_network_configs(1, TIMEOUT);
+    assert_eq!(cfgs[0].addresses, vec!["10.200.0.2/32"]);
+    assert_eq!(cfgs[0].routes, vec!["10.100.0.0/16"]);
+
+    assert_eq!(gw1.tokens.lock().unwrap().as_slice(), &[ACCESS_TOKEN]);
+
+    check_exchange(&rt, &tun, &mut gw1, [10, 100, 1, 1], b"hello");
+    assert!(!host.protected.lock().unwrap().is_empty());
+
+    let st = get_stats(tunnel);
+    assert_eq!(st.state, OCTELIUM_STATE_CONNECTED);
+    assert_eq!(st.gateways, 1);
+    assert_eq!(st.connected_gateways, 1);
+
+    // Adding a Gateway keeps the connection of the existing one.
+    spec.gateways
+        .push(get_gateway_spec("gw-2", &gw2, &["10.100.2.0/24"]));
+    assert_eq!(spec.apply(tunnel), OCTELIUM_OK, "{}", get_last_error());
+
+    check_exchange(&rt, &tun, &mut gw2, [10, 100, 2, 1], b"gw-2");
+    check_exchange(&rt, &tun, &mut gw1, [10, 100, 1, 1], b"gw-1");
+    assert_eq!(gw1.connections.load(Ordering::SeqCst), 1);
+
+    // Updating the CIDRs of a Gateway only updates the routes.
+    spec.gateways[0].cidrs.push("10.100.3.0/24".to_string());
+    assert_eq!(spec.apply(tunnel), OCTELIUM_OK, "{}", get_last_error());
+    check_exchange(&rt, &tun, &mut gw1, [10, 100, 3, 1], b"new cidr");
+    assert_eq!(gw1.connections.load(Ordering::SeqCst), 1);
+
+    // Changing the network reconnects the Gateways.
+    assert_eq!(set_network_state(tunnel, true, "network-2"), OCTELIUM_OK);
+    check_exchange(
+        &rt,
+        &tun,
+        &mut gw1,
+        [10, 100, 1, 1],
+        b"after network change",
+    );
+    assert_eq!(gw1.connections.load(Ordering::SeqCst), 2);
+
+    // The Gateway connection is lost and the access token is no longer valid.
+    host.token_result
+        .store(OCTELIUM_ERR_UNAUTHENTICATED, Ordering::SeqCst);
+    spec.gateways.remove(1);
+    assert_eq!(spec.apply(tunnel), OCTELIUM_OK, "{}", get_last_error());
+
+    gw1.conn
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap()
+        .close(0u32.into(), b"");
+
+    let ev = host.wait_state(OCTELIUM_STATE_RECONNECTING, TIMEOUT);
+    let ev = if ev.error == OCTELIUM_ERR_UNAUTHENTICATED {
+        ev
+    } else {
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        loop {
+            let ev = host.get_states().last().cloned().unwrap();
+            if ev.error == OCTELIUM_ERR_UNAUTHENTICATED || std::time::Instant::now() > deadline {
+                break ev;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    assert_eq!(ev.error, OCTELIUM_ERR_UNAUTHENTICATED, "{ev:?}");
+
+    host.token_result.store(OCTELIUM_OK, Ordering::SeqCst);
+    host.wait_state(OCTELIUM_STATE_CONNECTED, Duration::from_secs(30));
+    check_exchange(&rt, &tun, &mut gw1, [10, 100, 1, 1], b"reconnected");
+
+    // The Gateway rejects an invalid access token.
+    *host.access_token.lock().unwrap() = "invalid".to_string();
+    gw1.conn
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap()
+        .close(0u32.into(), b"");
+    host.wait_state(OCTELIUM_STATE_RECONNECTING, TIMEOUT);
+
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while !gw1.tokens.lock().unwrap().iter().any(|t| t == "invalid") {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Switching the tunnel mode replaces the transport.
+    spec.tunnel_mode = OCTELIUM_TUNNEL_MODE_WIREGUARD;
+    assert_eq!(spec.apply(tunnel), OCTELIUM_ERR_INVALID_ARGUMENT);
+    assert!(
+        get_last_error().contains("private key"),
+        "{}",
+        get_last_error()
+    );
+
+    drop(guard);
+
+    gw1.endpoint.close(0u32.into(), b"");
+    gw2.endpoint.close(0u32.into(), b"");
+}

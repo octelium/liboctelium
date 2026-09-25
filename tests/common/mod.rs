@@ -1,0 +1,585 @@
+// Copyright Octelium Labs, LLC. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#![allow(dead_code)]
+
+pub mod wg;
+
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixDatagram;
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use octelium::abi::*;
+use octelium::capi::*;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Event {
+    pub typ: u32,
+    pub state: u32,
+    pub error: i32,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NetworkConfig {
+    pub generation: u64,
+    pub addresses: Vec<String>,
+    pub routes: Vec<String>,
+    pub dns_servers: Vec<String>,
+    pub search_domains: Vec<String>,
+    pub match_domains: Vec<String>,
+    pub match_all_domains: bool,
+    pub has_dns: bool,
+    pub mtu: u32,
+}
+
+pub struct TestHost {
+    pub tunnel: AtomicU64,
+    pub tun_fd: AtomicI32,
+    pub access_token: Mutex<String>,
+    pub token_result: AtomicI32,
+    pub events: Mutex<Vec<Event>>,
+    pub network_configs: Mutex<Vec<NetworkConfig>>,
+    pub token_requests: AtomicU64,
+    pub protected: Mutex<Vec<i32>>,
+    cond: Condvar,
+}
+
+impl TestHost {
+    pub fn new() -> Arc<TestHost> {
+        Arc::new(TestHost {
+            tunnel: AtomicU64::new(0),
+            tun_fd: AtomicI32::new(-1),
+            access_token: Mutex::new("access-token".to_string()),
+            token_result: AtomicI32::new(OCTELIUM_OK),
+            events: Mutex::new(Vec::new()),
+            network_configs: Mutex::new(Vec::new()),
+            token_requests: AtomicU64::new(0),
+            protected: Mutex::new(Vec::new()),
+            cond: Condvar::new(),
+        })
+    }
+
+    pub fn get_opts(self: &Arc<Self>) -> octelium_tunnel_opts_t {
+        // The context is intentionally leaked so that it outlives the tunnel
+        // even if a test panics before freeing it.
+        octelium_tunnel_opts_t {
+            ctx: Arc::into_raw(self.clone()) as *mut c_void,
+            on_event: Some(on_event),
+            on_request: Some(on_request),
+            protect_socket: Some(protect_socket),
+            platform: OCTELIUM_PLATFORM_HOST,
+            log_level: OCTELIUM_LOG_LEVEL_DEBUG,
+            device_name: std::ptr::null(),
+        }
+    }
+
+    pub fn new_tunnel(self: &Arc<Self>) -> TunnelGuard {
+        let opts = self.get_opts();
+        let mut tunnel = 0;
+        let ret = unsafe { octelium_tunnel_new(OCTELIUM_ABI_VERSION, &opts, &mut tunnel) };
+        assert_eq!(ret, OCTELIUM_OK, "{}", get_last_error());
+        self.tunnel.store(tunnel, Ordering::SeqCst);
+        TunnelGuard(tunnel)
+    }
+
+    pub fn get_states(&self) -> Vec<Event> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.typ == OCTELIUM_EVENT_STATE)
+            .cloned()
+            .collect()
+    }
+
+    pub fn get_logs(&self) -> Vec<String> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.typ == OCTELIUM_EVENT_LOG)
+            .map(|e| e.message.clone())
+            .collect()
+    }
+
+    pub fn wait_state(&self, state: u32, timeout: Duration) -> Event {
+        let deadline = Instant::now() + timeout;
+        let mut events = self.events.lock().unwrap();
+        loop {
+            if let Some(ev) = events
+                .iter()
+                .rev()
+                .find(|e| e.typ == OCTELIUM_EVENT_STATE)
+                .filter(|e| e.state == state)
+            {
+                return ev.clone();
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                drop(events);
+                panic!(
+                    "Timed out waiting for state {state}. States: {:?}",
+                    self.get_states()
+                );
+            }
+
+            events = self.cond.wait_timeout(events, deadline - now).unwrap().0;
+        }
+    }
+
+    pub fn wait_network_configs(&self, n: usize, timeout: Duration) -> Vec<NetworkConfig> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let ret = self.network_configs.lock().unwrap().clone();
+            if ret.len() >= n {
+                return ret;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Timed out waiting for network configs"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+// TunnelGuard frees the tunnel once it is dropped.
+pub struct TunnelGuard(pub u64);
+
+impl TunnelGuard {
+    pub fn id(&self) -> u64 {
+        self.0
+    }
+}
+
+impl Drop for TunnelGuard {
+    fn drop(&mut self) {
+        octelium_tunnel_free(self.0);
+    }
+}
+
+pub fn get_last_error() -> String {
+    unsafe { CStr::from_ptr(octelium_last_error()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+unsafe fn get_string(ptr: *const c_char) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    unsafe { CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+unsafe fn get_strings(ptr: *const *const c_char, len: usize) -> Vec<String> {
+    if len == 0 {
+        return Vec::new();
+    }
+    unsafe { std::slice::from_raw_parts(ptr, len) }
+        .iter()
+        .map(|s| unsafe { get_string(*s) })
+        .collect()
+}
+
+unsafe fn get_prefixes(ptr: *const octelium_prefix_t, len: usize) -> Vec<String> {
+    if len == 0 {
+        return Vec::new();
+    }
+    unsafe { std::slice::from_raw_parts(ptr, len) }
+        .iter()
+        .map(|p| format!("{}/{}", unsafe { get_string(p.address) }, p.prefix_len))
+        .collect()
+}
+
+unsafe extern "C" fn on_event(ctx: *mut c_void, event: *const octelium_event_t) {
+    let host = unsafe { &*(ctx as *const TestHost) };
+    let event = unsafe { &*event };
+
+    let ev = Event {
+        typ: event.typ,
+        state: event.state,
+        error: event.error,
+        message: unsafe { get_string(event.message) },
+    };
+
+    if std::env::var("OCTELIUM_TEST_LOGS").is_ok() {
+        eprintln!("event: {ev:?}");
+    }
+
+    host.events.lock().unwrap().push(ev);
+    host.cond.notify_all();
+}
+
+unsafe extern "C" fn on_request(
+    ctx: *mut c_void,
+    request_id: u64,
+    request: *const octelium_request_t,
+) {
+    let host = unsafe { &*(ctx as *const TestHost) };
+    let request = unsafe { &*request };
+    let tunnel = host.tunnel.load(Ordering::SeqCst);
+
+    match request.typ {
+        OCTELIUM_REQUEST_APPLY_NETWORK_CONFIG => {
+            let cfg = unsafe { &*request.network_config };
+            let mut ret = NetworkConfig {
+                generation: cfg.generation,
+                addresses: unsafe { get_prefixes(cfg.addresses, cfg.addresses_len) },
+                routes: unsafe { get_prefixes(cfg.routes, cfg.routes_len) },
+                mtu: cfg.mtu,
+                ..Default::default()
+            };
+
+            if let Some(dns) = unsafe { cfg.dns.as_ref() } {
+                ret.has_dns = true;
+                ret.dns_servers = unsafe { get_strings(dns.servers, dns.servers_len) };
+                ret.search_domains =
+                    unsafe { get_strings(dns.search_domains, dns.search_domains_len) };
+                ret.match_domains =
+                    unsafe { get_strings(dns.match_domains, dns.match_domains_len) };
+                ret.match_all_domains = dns.match_all_domains != 0;
+            }
+
+            host.network_configs.lock().unwrap().push(ret);
+
+            let resp = octelium_response_t {
+                result: OCTELIUM_OK,
+                message: std::ptr::null(),
+                tun_fd: host.tun_fd.load(Ordering::SeqCst),
+                access_token: std::ptr::null(),
+            };
+
+            let ret = unsafe { octelium_tunnel_complete_request(tunnel, request_id, &resp) };
+            if ret != OCTELIUM_OK {
+                eprintln!("Could not complete the request: {}", get_last_error());
+            }
+        }
+        OCTELIUM_REQUEST_GET_ACCESS_TOKEN => {
+            host.token_requests.fetch_add(1, Ordering::SeqCst);
+
+            let token = CString::new(host.access_token.lock().unwrap().clone()).unwrap_or_default();
+            let resp = octelium_response_t {
+                result: host.token_result.load(Ordering::SeqCst),
+                message: c"Authentication is required".as_ptr(),
+                tun_fd: -1,
+                access_token: token.as_ptr(),
+            };
+
+            unsafe { octelium_tunnel_complete_request(tunnel, request_id, &resp) };
+        }
+        _ => panic!("Unknown request type: {}", request.typ),
+    }
+}
+
+unsafe extern "C" fn protect_socket(ctx: *mut c_void, fd: i32) -> i32 {
+    let host = unsafe { &*(ctx as *const TestHost) };
+    host.protected.lock().unwrap().push(fd);
+    0
+}
+
+// TunPair is a pair of connected datagram sockets that emulates a TUN
+// interface. The tunnel receives the fd of the first socket while the test
+// uses the second one as the OS side of the interface.
+pub struct TunPair {
+    pub tunnel_side: UnixDatagram,
+    pub os_side: UnixDatagram,
+}
+
+impl TunPair {
+    pub fn new() -> TunPair {
+        let (tunnel_side, os_side) = UnixDatagram::pair().unwrap();
+        os_side
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        TunPair {
+            tunnel_side,
+            os_side,
+        }
+    }
+
+    pub fn fd(&self) -> i32 {
+        self.tunnel_side.as_raw_fd()
+    }
+
+    pub fn send(&self, pkt: &[u8]) {
+        self.os_side.send(pkt).unwrap();
+    }
+
+    pub fn recv(&self) -> Vec<u8> {
+        self.try_recv(Duration::from_secs(10))
+            .expect("Timed out waiting for a packet from the tunnel")
+    }
+
+    pub fn try_recv(&self, timeout: Duration) -> Option<Vec<u8>> {
+        self.os_side.set_read_timeout(Some(timeout)).unwrap();
+
+        let mut buf = vec![0u8; 65536];
+        let n = self.os_side.recv(&mut buf).ok()?;
+        buf.truncate(n);
+        Some(buf)
+    }
+
+    // wait_recv waits for the given packet while skipping the stale ones.
+    pub fn wait_recv(&self, pkt: &[u8], timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            match self.try_recv(remaining) {
+                Some(got) if got == pkt => return true,
+                Some(_) => continue,
+                None => return false,
+            }
+        }
+        false
+    }
+}
+
+pub fn get_ipv4_udp_packet(src: [u8; 4], dst: [u8; 4], payload: &[u8]) -> Vec<u8> {
+    get_ipv4_udp_packet_with_ports(src, 40000, dst, 5353, payload)
+}
+
+pub fn get_ipv4_udp_packet_with_ports(
+    src: [u8; 4],
+    src_port: u16,
+    dst: [u8; 4],
+    dst_port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let total = 20 + 8 + payload.len();
+    let mut ret = vec![0u8; total];
+
+    ret[0] = 0x45;
+    ret[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    ret[8] = 64;
+    ret[9] = 17;
+    ret[12..16].copy_from_slice(&src);
+    ret[16..20].copy_from_slice(&dst);
+
+    let mut sum: u32 = 0;
+    for i in (0..20).step_by(2) {
+        sum += u16::from_be_bytes([ret[i], ret[i + 1]]) as u32;
+    }
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    ret[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+
+    ret[20..22].copy_from_slice(&src_port.to_be_bytes());
+    ret[22..24].copy_from_slice(&dst_port.to_be_bytes());
+    ret[24..26].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+    ret[28..].copy_from_slice(payload);
+
+    ret
+}
+
+pub struct GatewaySpec {
+    pub id: String,
+    pub hostname: String,
+    pub addresses: Vec<String>,
+    pub cidrs: Vec<String>,
+    pub wireguard: Option<(String, i32)>,
+    pub quicv0: Option<i32>,
+}
+
+pub struct ConfigSpec {
+    pub domain: String,
+    pub tunnel_mode: u32,
+    pub dns_mode: u32,
+    pub l3_mode: u32,
+    pub mtu: i32,
+    pub pref_mtu: i32,
+    pub key: Option<[u8; 32]>,
+    pub addresses: Vec<(String, String)>,
+    pub cidr: (String, String),
+    pub dns_servers: Vec<String>,
+    pub gateways: Vec<GatewaySpec>,
+}
+
+impl ConfigSpec {
+    pub fn with_c<R>(&self, f: impl FnOnce(&octelium_config_t) -> R) -> R {
+        let mut strs: Vec<CString> = Vec::new();
+        let mut cstr = |s: &str| -> *const c_char {
+            if s.is_empty() {
+                return std::ptr::null();
+            }
+            let c = CString::new(s).unwrap();
+            let ret = c.as_ptr();
+            strs.push(c);
+            ret
+        };
+
+        let domain = cstr(&self.domain);
+
+        let addresses: Vec<octelium_dual_stack_network_t> = self
+            .addresses
+            .iter()
+            .map(|(v4, v6)| octelium_dual_stack_network_t {
+                v4: cstr(v4),
+                v6: cstr(v6),
+            })
+            .collect();
+
+        let cidr = octelium_dual_stack_network_t {
+            v4: cstr(&self.cidr.0),
+            v6: cstr(&self.cidr.1),
+        };
+
+        let dns_servers: Vec<*const c_char> = self.dns_servers.iter().map(|s| cstr(s)).collect();
+
+        let mut gw_lists: Vec<(Vec<*const c_char>, Vec<*const c_char>)> = Vec::new();
+        let mut wgs: Vec<Box<octelium_gateway_wireguard_t>> = Vec::new();
+        let mut quics: Vec<Box<octelium_gateway_quicv0_t>> = Vec::new();
+        let mut gws_meta = Vec::new();
+
+        for gw in &self.gateways {
+            let id = cstr(&gw.id);
+            let hostname = cstr(&gw.hostname);
+            let addrs: Vec<*const c_char> = gw.addresses.iter().map(|s| cstr(s)).collect();
+            let cidrs: Vec<*const c_char> = gw.cidrs.iter().map(|s| cstr(s)).collect();
+
+            let wg = gw.wireguard.as_ref().map(|(k, port)| {
+                Box::new(octelium_gateway_wireguard_t {
+                    public_key: cstr(k),
+                    port: *port,
+                    keepalive_seconds: 0,
+                })
+            });
+
+            let quic = gw.quicv0.map(|port| {
+                Box::new(octelium_gateway_quicv0_t {
+                    port,
+                    keepalive_seconds: 0,
+                })
+            });
+
+            let wg_ptr = wg
+                .as_ref()
+                .map(|b| &**b as *const octelium_gateway_wireguard_t)
+                .unwrap_or(std::ptr::null());
+            let quic_ptr = quic
+                .as_ref()
+                .map(|b| &**b as *const octelium_gateway_quicv0_t)
+                .unwrap_or(std::ptr::null());
+
+            if let Some(wg) = wg {
+                wgs.push(wg);
+            }
+            if let Some(quic) = quic {
+                quics.push(quic);
+            }
+
+            gws_meta.push((id, hostname, wg_ptr, quic_ptr));
+            gw_lists.push((addrs, cidrs));
+        }
+
+        let gateways: Vec<octelium_gateway_t> = gws_meta
+            .iter()
+            .zip(gw_lists.iter())
+            .map(
+                |((id, hostname, wg, quic), (addrs, cidrs))| octelium_gateway_t {
+                    id: *id,
+                    hostname: *hostname,
+                    addresses: addrs.as_ptr(),
+                    addresses_len: addrs.len(),
+                    cidrs: cidrs.as_ptr(),
+                    cidrs_len: cidrs.len(),
+                    wireguard: *wg,
+                    quicv0: *quic,
+                },
+            )
+            .collect();
+
+        let key = self.key.unwrap_or([0u8; 32]);
+
+        let state = octelium_connection_state_t {
+            mtu: self.mtu,
+            l3_mode: self.l3_mode,
+            x25519_key: key.as_ptr(),
+            x25519_key_len: if self.key.is_some() { 32 } else { 0 },
+            addresses: addresses.as_ptr(),
+            addresses_len: addresses.len(),
+            gateways: gateways.as_ptr(),
+            gateways_len: gateways.len(),
+            dns_servers: dns_servers.as_ptr(),
+            dns_servers_len: dns_servers.len(),
+            cidr,
+        };
+
+        let prefs = octelium_preferences_t {
+            tunnel_mode: self.tunnel_mode,
+            dns_mode: self.dns_mode,
+            mtu: self.pref_mtu,
+            keepalive_seconds: 0,
+        };
+
+        let cfg = octelium_config_t {
+            domain,
+            state: &state,
+            preferences: &prefs,
+        };
+
+        f(&cfg)
+    }
+
+    pub fn apply(&self, tunnel: u64) -> i32 {
+        self.with_c(|cfg| unsafe { octelium_tunnel_set_config(tunnel, cfg) })
+    }
+}
+
+pub fn get_config_spec(tunnel_mode: u32, gateways: Vec<GatewaySpec>) -> ConfigSpec {
+    ConfigSpec {
+        domain: "example.com".to_string(),
+        tunnel_mode,
+        dns_mode: OCTELIUM_DNS_MODE_DEFAULT,
+        l3_mode: OCTELIUM_L3_MODE_BOTH,
+        mtu: 1280,
+        pref_mtu: 0,
+        key: Some([1u8; 32]),
+        addresses: vec![("10.200.0.2/32".to_string(), "fdee:200::2/128".to_string())],
+        cidr: ("10.100.0.0/16".to_string(), "fdee:100::/64".to_string()),
+        dns_servers: vec!["10.100.0.53".to_string()],
+        gateways,
+    }
+}
+
+pub fn set_network_state(tunnel: u64, is_available: bool, id: &str) -> i32 {
+    let id = CString::new(id).unwrap();
+    let st = octelium_network_state_t {
+        is_available: is_available as u8,
+        id: id.as_ptr(),
+    };
+
+    unsafe { octelium_tunnel_set_network_state(tunnel, &st) }
+}
+
+pub fn get_stats(tunnel: u64) -> octelium_stats_t {
+    let mut ret = octelium_stats_t::default();
+    let res = unsafe { octelium_tunnel_get_stats(tunnel, &mut ret) };
+    assert_eq!(res, OCTELIUM_OK, "{}", get_last_error());
+    ret
+}
+
+pub fn free_port() -> u16 {
+    std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}

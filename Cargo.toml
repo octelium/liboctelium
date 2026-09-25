@@ -1,0 +1,39 @@
+[package]
+name = "liboctelium"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "The Octelium tunnel engine embedded by the Octelium client applications"
+license = "Apache-2.0"
+repository = "https://github.com/octelium/liboctelium"
+publish = false
+
+[lib]
+name = "octelium"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+base64 = "0.22"
+bytes = "1"
+gotatun = { version = "0.9", default-features = false, features = ["device", "ring"] }
+ipnetwork = "0.21"
+libc = "0.2"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+socket2 = { version = "0.6", features = ["all"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
+tokio-util = { version = "0.7", default-features = false }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-core = { version = "0.1", default-features = false, features = ["std"] }
+webpki-roots = "1"
+zeroize = "1"
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+tokio = { version = "1", features = ["test-util"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "debuginfo"

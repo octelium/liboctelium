@@ -1,0 +1,574 @@
+// Copyright Octelium Labs, LLC. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::{HashMap, VecDeque};
+use std::ffi::{CString, c_char, c_void};
+use std::os::fd::OwnedFd;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle, ThreadId};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tokio::sync::oneshot;
+use tracing::debug;
+use zeroize::Zeroizing;
+
+use crate::abi::*;
+use crate::config::NetworkConfig;
+use crate::errors::{Code, Error, Result};
+
+const LOG_QUEUE_SIZE: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum State {
+    Idle = OCTELIUM_STATE_IDLE,
+    Connecting = OCTELIUM_STATE_CONNECTING,
+    Connected = OCTELIUM_STATE_CONNECTED,
+    Reconnecting = OCTELIUM_STATE_RECONNECTING,
+    Failed = OCTELIUM_STATE_FAILED,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum LogLevel {
+    Debug = OCTELIUM_LOG_LEVEL_DEBUG,
+    Info = OCTELIUM_LOG_LEVEL_INFO,
+    Warn = OCTELIUM_LOG_LEVEL_WARN,
+    Error = OCTELIUM_LOG_LEVEL_ERROR,
+}
+
+pub struct Callbacks {
+    pub ctx: *mut c_void,
+    pub on_event: octelium_event_fn,
+    pub on_request: octelium_request_fn,
+    pub protect_socket: Option<octelium_protect_socket_fn>,
+}
+
+// The host guarantees that its callbacks and their context can be used from
+// arbitrary threads.
+unsafe impl Send for Callbacks {}
+unsafe impl Sync for Callbacks {}
+
+pub enum Request {
+    ApplyNetworkConfig {
+        generation: u64,
+        config: NetworkConfig,
+    },
+    GetAccessToken,
+}
+
+impl Request {
+    fn get_type(&self) -> u32 {
+        match self {
+            Request::ApplyNetworkConfig { .. } => OCTELIUM_REQUEST_APPLY_NETWORK_CONFIG,
+            Request::GetAccessToken => OCTELIUM_REQUEST_GET_ACCESS_TOKEN,
+        }
+    }
+}
+
+pub enum Response {
+    ApplyNetworkConfig { tun_fd: Option<OwnedFd> },
+    GetAccessToken { access_token: Zeroizing<String> },
+}
+
+pub struct RawResponse {
+    pub result: i32,
+    pub message: String,
+    pub tun_fd: i32,
+    pub access_token: Zeroizing<String>,
+}
+
+enum Message {
+    State {
+        state: State,
+        err: Option<Error>,
+        created_at: i64,
+    },
+    Log {
+        level: LogLevel,
+        message: String,
+        created_at: i64,
+    },
+    Request {
+        id: u64,
+        request: Request,
+    },
+}
+
+struct Queue {
+    mu: Mutex<QueueInner>,
+    cond: Condvar,
+}
+
+struct QueueInner {
+    msgs: VecDeque<Message>,
+    logs: usize,
+    is_closed: bool,
+}
+
+struct PendingRequest {
+    typ: u32,
+    tx: oneshot::Sender<Result<Response>>,
+}
+
+pub struct Host {
+    cb: Callbacks,
+    log_level: LogLevel,
+    queue: Arc<Queue>,
+    is_closed: AtomicBool,
+    next_request_id: AtomicU64,
+    requests: Mutex<HashMap<u64, PendingRequest>>,
+    dispatcher: Mutex<Option<JoinHandle<()>>>,
+    dispatcher_id: Mutex<Option<ThreadId>>,
+}
+
+impl Host {
+    pub fn new(cb: Callbacks, log_level: LogLevel) -> Result<Arc<Host>> {
+        let queue = Arc::new(Queue {
+            mu: Mutex::new(QueueInner {
+                msgs: VecDeque::new(),
+                logs: 0,
+                is_closed: false,
+            }),
+            cond: Condvar::new(),
+        });
+
+        let ret = Arc::new(Host {
+            cb,
+            log_level,
+            queue: queue.clone(),
+            is_closed: AtomicBool::new(false),
+            next_request_id: AtomicU64::new(0),
+            requests: Mutex::new(HashMap::new()),
+            dispatcher: Mutex::new(None),
+            dispatcher_id: Mutex::new(None),
+        });
+
+        let host = Arc::downgrade(&ret);
+        let handle = thread::Builder::new()
+            .name("octelium-host".to_string())
+            .spawn(move || run_dispatcher(queue, host))
+            .map_err(|e| Error::internal(format!("Could not start the host dispatcher: {e}")))?;
+
+        *lock(&ret.dispatcher_id) = Some(handle.thread().id());
+        *lock(&ret.dispatcher) = Some(handle);
+
+        Ok(ret)
+    }
+
+    pub fn get_log_level(&self) -> LogLevel {
+        self.log_level
+    }
+
+    pub fn send_state(&self, state: State, err: Option<Error>) {
+        self.push(Message::State {
+            state,
+            err,
+            created_at: now_unix_ms(),
+        });
+    }
+
+    pub fn send_log(&self, level: LogLevel, message: String) {
+        self.push(Message::Log {
+            level,
+            message,
+            created_at: now_unix_ms(),
+        });
+    }
+
+    fn push(&self, msg: Message) {
+        let mut inner = lock(&self.queue.mu);
+        if inner.is_closed {
+            return;
+        }
+
+        if let Message::Log { .. } = msg {
+            if inner.logs >= LOG_QUEUE_SIZE {
+                return;
+            }
+            inner.logs += 1;
+        }
+
+        inner.msgs.push_back(msg);
+        self.queue.cond.notify_one();
+    }
+
+    pub fn protect_socket(&self, fd: i32) -> Result<()> {
+        let Some(protect_socket) = self.cb.protect_socket else {
+            return Ok(());
+        };
+
+        if self.is_closed.load(Ordering::Acquire) {
+            return Err(Error::invalid_state("The tunnel is closed"));
+        }
+
+        let ret = unsafe { protect_socket(self.cb.ctx, fd) };
+        if ret != 0 {
+            return Err(Error::platform(format!(
+                "The host could not protect the socket: {ret}"
+            )));
+        }
+
+        Ok(())
+    }
+
+    pub async fn do_request(&self, request: Request, timeout: Duration) -> Result<Response> {
+        if self.is_closed.load(Ordering::Acquire) {
+            return Err(Error::invalid_state("The tunnel is closed"));
+        }
+
+        let id = self.next_request_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, rx) = oneshot::channel();
+
+        lock(&self.requests).insert(
+            id,
+            PendingRequest {
+                typ: request.get_type(),
+                tx,
+            },
+        );
+
+        let _guard = RequestGuard { host: self, id };
+
+        self.push(Message::Request { id, request });
+
+        match tokio::time::timeout(timeout, rx).await {
+            Err(_) => Err(Error::new(
+                Code::Timeout,
+                "Timed out waiting for the host to complete the request",
+            )),
+            Ok(Err(_)) => Err(Error::invalid_state("The request was abandoned")),
+            Ok(Ok(ret)) => ret,
+        }
+    }
+
+    pub fn complete_request(&self, id: u64, resp: RawResponse) -> Result<()> {
+        let Some(pending) = lock(&self.requests).remove(&id) else {
+            return Err(Error::not_found(format!("Unknown request: {id}")));
+        };
+
+        if resp.result != OCTELIUM_OK {
+            let message = if resp.message.is_empty() {
+                "The host could not complete the request".to_string()
+            } else {
+                resp.message
+            };
+
+            let _ = pending
+                .tx
+                .send(Err(Error::new(Code::from_i32(resp.result), message)));
+            return Ok(());
+        }
+
+        let (ret, result) = match pending.typ {
+            OCTELIUM_REQUEST_APPLY_NETWORK_CONFIG => match get_tun_fd(resp.tun_fd) {
+                Ok(tun_fd) => (Ok(Response::ApplyNetworkConfig { tun_fd }), Ok(())),
+                Err(err) => (Err(Error::platform(err.message())), Err(err)),
+            },
+            _ => {
+                if resp.access_token.is_empty() {
+                    let err = Error::invalid_argument("The access token is not set");
+                    (Err(Error::platform(err.message())), Err(err))
+                } else {
+                    (
+                        Ok(Response::GetAccessToken {
+                            access_token: resp.access_token,
+                        }),
+                        Ok(()),
+                    )
+                }
+            }
+        };
+
+        let _ = pending.tx.send(ret);
+
+        result
+    }
+
+    pub fn close(&self) {
+        if self.is_closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+
+        {
+            let mut inner = lock(&self.queue.mu);
+            inner.is_closed = true;
+            inner.msgs.clear();
+            self.queue.cond.notify_all();
+        }
+
+        lock(&self.requests).clear();
+
+        let handle = lock(&self.dispatcher).take();
+        let dispatcher_id = *lock(&self.dispatcher_id);
+
+        if let Some(handle) = handle {
+            if dispatcher_id == Some(thread::current().id()) {
+                debug!(
+                    "The tunnel is freed from within a callback. Not waiting for the dispatcher"
+                );
+                return;
+            }
+
+            let _ = handle.join();
+        }
+    }
+
+    fn dispatch(&self, msg: Message) {
+        match msg {
+            Message::State {
+                state,
+                err,
+                created_at,
+            } => {
+                let message = err.as_ref().map(|e| to_cstring(e.message()));
+                let ev = octelium_event_t {
+                    typ: OCTELIUM_EVENT_STATE,
+                    state: state as u32,
+                    error: err.as_ref().map(|e| e.code() as i32).unwrap_or(OCTELIUM_OK),
+                    log_level: 0,
+                    created_at,
+                    message: message
+                        .as_ref()
+                        .map(|m| m.as_ptr())
+                        .unwrap_or(std::ptr::null()),
+                };
+
+                unsafe { (self.cb.on_event)(self.cb.ctx, &ev) };
+            }
+            Message::Log {
+                level,
+                message,
+                created_at,
+            } => {
+                let message = to_cstring(&message);
+                let ev = octelium_event_t {
+                    typ: OCTELIUM_EVENT_LOG,
+                    state: 0,
+                    error: OCTELIUM_OK,
+                    log_level: level as u32,
+                    created_at,
+                    message: message.as_ptr(),
+                };
+
+                unsafe { (self.cb.on_event)(self.cb.ctx, &ev) };
+            }
+            Message::Request { id, request } => match request {
+                Request::ApplyNetworkConfig { generation, config } => {
+                    let c = CNetworkConfig::new(generation, &config);
+                    let req = octelium_request_t {
+                        typ: OCTELIUM_REQUEST_APPLY_NETWORK_CONFIG,
+                        network_config: &c.cfg,
+                    };
+
+                    unsafe { (self.cb.on_request)(self.cb.ctx, id, &req) };
+                }
+                Request::GetAccessToken => {
+                    let req = octelium_request_t {
+                        typ: OCTELIUM_REQUEST_GET_ACCESS_TOKEN,
+                        network_config: std::ptr::null(),
+                    };
+
+                    unsafe { (self.cb.on_request)(self.cb.ctx, id, &req) };
+                }
+            },
+        }
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+struct RequestGuard<'a> {
+    host: &'a Host,
+    id: u64,
+}
+
+impl Drop for RequestGuard<'_> {
+    fn drop(&mut self) {
+        lock(&self.host.requests).remove(&self.id);
+    }
+}
+
+fn run_dispatcher(queue: Arc<Queue>, host: std::sync::Weak<Host>) {
+    loop {
+        let msg = {
+            let mut inner = lock(&queue.mu);
+            loop {
+                if inner.is_closed {
+                    return;
+                }
+
+                if let Some(msg) = inner.msgs.pop_front() {
+                    if let Message::Log { .. } = msg {
+                        inner.logs -= 1;
+                    }
+                    break msg;
+                }
+
+                inner = queue.cond.wait(inner).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+
+        let Some(host) = host.upgrade() else {
+            return;
+        };
+
+        if host.is_closed.load(Ordering::Acquire) {
+            return;
+        }
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| host.dispatch(msg)));
+    }
+}
+
+#[cfg(unix)]
+fn get_tun_fd(fd: i32) -> Result<Option<OwnedFd>> {
+    use std::os::fd::BorrowedFd;
+
+    if fd < 0 {
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        {
+            let fd = crate::tun::find_utun_fd()?;
+            let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+            return fd.try_clone_to_owned().map(Some).map_err(|e| {
+                Error::platform(format!("Could not duplicate the TUN file descriptor: {e}"))
+            });
+        }
+
+        #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+        return Err(Error::invalid_argument(
+            "The TUN file descriptor is not set",
+        ));
+    }
+
+    let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+    fd.try_clone_to_owned().map(Some).map_err(|e| {
+        Error::invalid_argument(format!("Could not duplicate the TUN file descriptor: {e}"))
+    })
+}
+
+#[cfg(not(unix))]
+fn get_tun_fd(_fd: i32) -> Result<Option<OwnedFd>> {
+    Err(Error::unsupported(
+        "File descriptors are not supported on this platform",
+    ))
+}
+
+struct CNetworkConfig {
+    _strs: Vec<CString>,
+    _addresses: Vec<octelium_prefix_t>,
+    _routes: Vec<octelium_prefix_t>,
+    _dns_strs: [Vec<*const c_char>; 3],
+    _dns: Option<Box<octelium_dns_config_t>>,
+    cfg: octelium_network_config_t,
+}
+
+impl CNetworkConfig {
+    fn new(generation: u64, arg: &NetworkConfig) -> CNetworkConfig {
+        let mut strs = Vec::new();
+
+        let mut to_prefixes = |lst: &[ipnetwork::IpNetwork]| -> Vec<octelium_prefix_t> {
+            lst.iter()
+                .map(|itm| {
+                    let s = to_cstring(&itm.ip().to_string());
+                    let ret = octelium_prefix_t {
+                        address: s.as_ptr(),
+                        prefix_len: itm.prefix() as u32,
+                    };
+                    strs.push(s);
+                    ret
+                })
+                .collect()
+        };
+
+        let addresses = to_prefixes(&arg.addresses);
+        let routes = to_prefixes(&arg.routes);
+
+        let mut to_ptrs = |lst: Vec<String>| -> Vec<*const c_char> {
+            lst.iter()
+                .map(|itm| {
+                    let s = to_cstring(itm);
+                    let ret = s.as_ptr();
+                    strs.push(s);
+                    ret
+                })
+                .collect()
+        };
+
+        let (dns_strs, dns) = match &arg.dns {
+            None => ([Vec::new(), Vec::new(), Vec::new()], None),
+            Some(dns) => {
+                let dns_strs = [
+                    to_ptrs(dns.servers.iter().map(|s| s.to_string()).collect()),
+                    to_ptrs(dns.search_domains.clone()),
+                    to_ptrs(dns.match_domains.clone()),
+                ];
+
+                let ret = Box::new(octelium_dns_config_t {
+                    servers: dns_strs[0].as_ptr(),
+                    servers_len: dns_strs[0].len(),
+                    search_domains: dns_strs[1].as_ptr(),
+                    search_domains_len: dns_strs[1].len(),
+                    match_domains: dns_strs[2].as_ptr(),
+                    match_domains_len: dns_strs[2].len(),
+                    match_all_domains: dns.match_all_domains as u8,
+                });
+
+                (dns_strs, Some(ret))
+            }
+        };
+
+        let cfg = octelium_network_config_t {
+            generation,
+            addresses: addresses.as_ptr(),
+            addresses_len: addresses.len(),
+            routes: routes.as_ptr(),
+            routes_len: routes.len(),
+            dns: dns
+                .as_ref()
+                .map(|d| &**d as *const octelium_dns_config_t)
+                .unwrap_or(std::ptr::null()),
+            mtu: arg.mtu,
+        };
+
+        CNetworkConfig {
+            _strs: strs,
+            _addresses: addresses,
+            _routes: routes,
+            _dns_strs: dns_strs,
+            _dns: dns,
+            cfg,
+        }
+    }
+}
+
+pub fn to_cstring(arg: &str) -> CString {
+    CString::new(arg.replace('\0', "")).unwrap_or_default()
+}
+
+pub fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn lock<T>(mu: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mu.lock().unwrap_or_else(|e| e.into_inner())
+}
