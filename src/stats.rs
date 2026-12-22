@@ -49,8 +49,8 @@ impl Stats {
         self.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
     }
 
-    pub fn add_dropped(&self) {
-        self.dropped_packets.fetch_add(1, Ordering::Relaxed);
+    pub fn add_dropped(&self, n: u64) {
+        self.dropped_packets.fetch_add(n, Ordering::Relaxed);
     }
 
     pub fn set_state(&self, state: u32) {

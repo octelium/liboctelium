@@ -23,6 +23,7 @@ use gotatun::packet::{Ip, Packet, PacketBufPool};
 use gotatun::tun::{IpRecv, IpSend, MtuWatcher};
 use gotatun::udp::socket::UdpSocketFactory;
 use gotatun::x25519::{PublicKey, StaticSecret};
+use gotatun_noise::PresharedKey;
 use tokio::sync::mpsc;
 
 use super::free_port;
@@ -74,15 +75,28 @@ pub struct Gateway {
 }
 
 pub async fn new_gateway(secret: [u8; 32], client_secret: [u8; 32]) -> Gateway {
+    new_gateway_with_opts(secret, client_secret, None, free_port()).await
+}
+
+pub async fn new_gateway_with_opts(
+    secret: [u8; 32],
+    client_secret: [u8; 32],
+    preshared_key: Option<[u8; 32]>,
+    port: u16,
+) -> Gateway {
     let (out_tx, out_rx) = mpsc::unbounded_channel();
     let (in_tx, in_rx) = mpsc::unbounded_channel();
 
+    let public_key = get_public_key(secret);
     let secret = StaticSecret::from(secret);
-    let public_key =
-        base64::engine::general_purpose::STANDARD.encode(PublicKey::from(&secret).as_bytes());
     let client_public_key = PublicKey::from(&StaticSecret::from(client_secret));
 
-    let port = free_port();
+    let mut peer = Peer::new(client_public_key)
+        .with_allowed_ip("10.200.0.0/16".parse().unwrap())
+        .with_allowed_ip("fdee:200::/64".parse().unwrap());
+    if let Some(preshared_key) = preshared_key {
+        peer = peer.with_preshared_key(PresharedKey::from(preshared_key));
+    }
 
     let device = DeviceBuilder::new()
         .with_default_udp()
@@ -92,11 +106,7 @@ pub async fn new_gateway(secret: [u8; 32], client_secret: [u8; 32]) -> Gateway {
             in_rx: Arc::new(tokio::sync::Mutex::new(in_rx)),
         })
         .with_private_key(secret)
-        .with_peer(
-            Peer::new(client_public_key)
-                .with_allowed_ip("10.200.0.0/16".parse().unwrap())
-                .with_allowed_ip("fdee:200::/64".parse().unwrap()),
-        )
+        .with_peer(peer)
         .build()
         .await
         .unwrap();
@@ -108,6 +118,11 @@ pub async fn new_gateway(secret: [u8; 32], client_secret: [u8; 32]) -> Gateway {
         out_rx,
         in_tx,
     }
+}
+
+pub fn get_public_key(secret: [u8; 32]) -> String {
+    base64::engine::general_purpose::STANDARD
+        .encode(PublicKey::from(&StaticSecret::from(secret)).as_bytes())
 }
 
 pub async fn wait_gw_recv(gw: &mut Gateway, pkt: &[u8], timeout: Duration) -> bool {

@@ -18,33 +18,37 @@ use quinn::crypto::rustls::QuicClientConfig;
 use rustls::DigitallySignedStruct;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 
 use crate::errors::{Error, Result};
 
 const ALPN_H3: &[u8] = b"h3";
 
-pub fn is_insecure() -> bool {
-    std::env::var("OCTELIUM_INSECURE_TLS").is_ok_and(|v| v == "true")
+#[derive(Clone, Debug, Default)]
+pub struct TLSOpts {
+    pub is_insecure: bool,
+    // RootCerts are the PEM-encoded CA certificates that are trusted in
+    // addition to the public ones.
+    pub root_certs: Vec<u8>,
 }
 
-pub fn get_client_config(is_insecure: bool) -> Result<Arc<QuicClientConfig>> {
+pub fn get_client_config(opts: &TLSOpts) -> Result<Arc<QuicClientConfig>> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
 
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| Error::internal(format!("Could not create the TLS config: {e}")))?;
 
-    let mut ret = if is_insecure {
+    let mut ret = if opts.is_insecure {
         builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(InsecureVerifier { provider }))
             .with_no_client_auth()
     } else {
-        let roots = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
-        builder.with_root_certificates(roots).with_no_client_auth()
+        builder
+            .with_root_certificates(get_root_certs(&opts.root_certs)?)
+            .with_no_client_auth()
     };
 
     ret.alpn_protocols = vec![ALPN_H3.to_vec()];
@@ -52,6 +56,31 @@ pub fn get_client_config(is_insecure: bool) -> Result<Arc<QuicClientConfig>> {
     QuicClientConfig::try_from(ret)
         .map(Arc::new)
         .map_err(|e| Error::internal(format!("Could not create the QUIC TLS config: {e}")))
+}
+
+fn get_root_certs(pem: &[u8]) -> Result<rustls::RootCertStore> {
+    let mut ret = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+
+    if pem.is_empty() {
+        return Ok(ret);
+    }
+
+    let mut n = 0;
+    for cert in CertificateDer::pem_slice_iter(pem) {
+        let cert = cert
+            .map_err(|e| Error::invalid_argument(format!("Could not parse the root certs: {e}")))?;
+        ret.add(cert)
+            .map_err(|e| Error::invalid_argument(format!("Invalid root cert: {e}")))?;
+        n += 1;
+    }
+
+    if n == 0 {
+        return Err(Error::invalid_argument("Could not find any root cert"));
+    }
+
+    Ok(ret)
 }
 
 #[derive(Debug)]
@@ -103,5 +132,28 @@ impl ServerCertVerifier for InsecureVerifier {
         self.provider
             .signature_verification_algorithms
             .supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_get_root_certs() {
+        let n = webpki_roots::TLS_SERVER_ROOTS.len();
+        assert_eq!(get_root_certs(&[]).unwrap().len(), n);
+
+        let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap().pem();
+        assert_eq!(get_root_certs(cert.as_bytes()).unwrap().len(), n + 1);
+
+        assert!(get_root_certs(b"invalid").is_err());
+        assert!(
+            get_root_certs(b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
+                .is_err()
+        );
     }
 }

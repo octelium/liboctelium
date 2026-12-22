@@ -81,6 +81,7 @@ fn test_native_linux() {
             addresses: vec!["127.0.0.1".to_string()],
             cidrs: vec!["10.100.0.0/16".to_string()],
             wireguard: Some((gw.public_key.clone(), gw.port as i32)),
+            use_preshared_key: false,
             quicv0: None,
         }],
     );

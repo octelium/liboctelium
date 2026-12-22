@@ -74,15 +74,16 @@ impl Platform {
         match self {
             Platform::Host(p) => p.apply(cfg).await,
             #[cfg(target_os = "linux")]
-            Platform::Linux(p) => p.apply(cfg),
+            Platform::Linux(p) => tokio::task::block_in_place(|| p.apply(cfg)),
         }
     }
 
-    pub async fn close(&mut self) {
+    // reset is called once the interface no longer exists.
+    pub fn reset(&mut self) {
         match self {
             Platform::Host(_) => {}
             #[cfg(target_os = "linux")]
-            Platform::Linux(p) => p.close(),
+            Platform::Linux(p) => tokio::task::block_in_place(|| p.reset()),
         }
     }
 }

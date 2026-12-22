@@ -40,13 +40,16 @@ fn get_rust_layout() -> Vec<(String, String, usize)> {
     [
         fields!(octelium_dual_stack_network_t: v4 => v4, v6 => v6),
         fields!(octelium_gateway_wireguard_t: public_key => public_key, port => port,
-            keepalive_seconds => keepalive_seconds),
+            keepalive_seconds => keepalive_seconds, use_preshared_key => use_preshared_key),
         fields!(octelium_gateway_quicv0_t: port => port, keepalive_seconds => keepalive_seconds),
         fields!(octelium_gateway_t: id => id, hostname => hostname, addresses => addresses,
             addresses_len => addresses_len, cidrs => cidrs, cidrs_len => cidrs_len,
             wireguard => wireguard, quicv0 => quicv0),
         fields!(octelium_connection_state_t: mtu => mtu, l3_mode => l3_mode,
-            x25519_key => x25519_key, x25519_key_len => x25519_key_len, addresses => addresses,
+            x25519_key => x25519_key, x25519_key_len => x25519_key_len,
+            wireguard_preshared_key_root => wireguard_preshared_key_root,
+            wireguard_preshared_key_root_len => wireguard_preshared_key_root_len,
+            addresses => addresses,
             addresses_len => addresses_len, gateways => gateways, gateways_len => gateways_len,
             dns_servers => dns_servers, dns_servers_len => dns_servers_len, cidr => cidr),
         fields!(octelium_preferences_t: tunnel_mode => tunnel_mode, dns_mode => dns_mode,
@@ -72,7 +75,8 @@ fn get_rust_layout() -> Vec<(String, String, usize)> {
             dropped_packets => dropped_packets),
         fields!(octelium_tunnel_opts_t: ctx => ctx, on_event => on_event,
             on_request => on_request, protect_socket => protect_socket, platform => platform,
-            log_level => log_level, device_name => device_name),
+            log_level => log_level, device_name => device_name, root_certs => root_certs,
+            insecure_tls => insecure_tls),
     ]
     .concat()
 }
@@ -157,6 +161,9 @@ fn test_tunnel_new() {
     assert_eq!(tunnel, 0);
     assert!(get_last_error().contains("Incompatible ABI version"));
 
+    let ret = unsafe { octelium_tunnel_new(OCTELIUM_ABI_VERSION + 1, &opts, &mut tunnel) };
+    assert_eq!(ret, OCTELIUM_ERR_UNSUPPORTED);
+
     let ret = unsafe { octelium_tunnel_new(OCTELIUM_ABI_VERSION, std::ptr::null(), &mut tunnel) };
     assert_eq!(ret, OCTELIUM_ERR_INVALID_ARGUMENT);
 
@@ -182,6 +189,12 @@ fn test_tunnel_new() {
     invalid.device_name = c"invalid/name".as_ptr();
     let ret = unsafe { octelium_tunnel_new(OCTELIUM_ABI_VERSION, &invalid, &mut tunnel) };
     assert_eq!(ret, OCTELIUM_ERR_INVALID_ARGUMENT);
+
+    let mut invalid = opts;
+    invalid.root_certs = c"invalid".as_ptr();
+    let ret = unsafe { octelium_tunnel_new(OCTELIUM_ABI_VERSION, &invalid, &mut tunnel) };
+    assert_eq!(ret, OCTELIUM_ERR_INVALID_ARGUMENT);
+    assert!(get_last_error().contains("root cert"));
 
     let ret = unsafe { octelium_tunnel_new(OCTELIUM_ABI_VERSION, &opts, &mut tunnel) };
     assert_eq!(ret, OCTELIUM_OK);
@@ -229,6 +242,23 @@ fn test_set_config_validation() {
         (Box::new(|s| s.dns_mode = 7), "Unsupported DNS mode"),
         (Box::new(|s| s.l3_mode = 7), "Unsupported l3Mode"),
         (Box::new(|s| s.key = None), "private key is not set"),
+        (
+            Box::new(|s| s.preshared_key_root = vec![1; 16]),
+            "preshared key root must be 32 bytes",
+        ),
+        (Box::new(|s| s.keepalive_seconds = -2), "Invalid keepalive"),
+        (
+            Box::new(|s| s.cidr.0 = "0.0.0.0/0".to_string()),
+            "cannot be a default route",
+        ),
+        (
+            Box::new(|s| s.addresses.clear()),
+            "No addresses found for the connection",
+        ),
+        (
+            Box::new(|s| s.mtu = 1200),
+            "The MTU must be at least 1280 for IPv6",
+        ),
         (Box::new(|s| s.mtu = 100), "The MTU must be between"),
         (Box::new(|s| s.pref_mtu = 1600), "The MTU must be between"),
         (
@@ -267,6 +297,7 @@ fn test_set_config_validation() {
                     addresses: vec![],
                     cidrs: vec![],
                     wireguard: None,
+                    use_preshared_key: false,
                     quicv0: None,
                 };
                 s.gateways.push(gw);
@@ -302,6 +333,7 @@ fn get_valid_spec() -> ConfigSpec {
                 "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".to_string(),
                 51820,
             )),
+            use_preshared_key: false,
             quicv0: None,
         }],
     )
@@ -399,6 +431,8 @@ fn test_free_from_callback() {
         platform: OCTELIUM_PLATFORM_HOST,
         log_level: OCTELIUM_LOG_LEVEL_ERROR,
         device_name: std::ptr::null(),
+        root_certs: std::ptr::null(),
+        insecure_tls: 0,
     };
 
     let mut tunnel = 0;
@@ -429,6 +463,8 @@ fn test_free_pending_request() {
         platform: OCTELIUM_PLATFORM_HOST,
         log_level: OCTELIUM_LOG_LEVEL_ERROR,
         device_name: std::ptr::null(),
+        root_certs: std::ptr::null(),
+        insecure_tls: 0,
     };
 
     let mut tunnel = 0;

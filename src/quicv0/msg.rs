@@ -24,6 +24,10 @@ use crate::errors::{Error, Result};
 pub const HDR_SIZE: usize = 8;
 pub const MAX_PAYLOAD_SIZE: usize = 4096;
 
+// MAX_ACCESS_TOKEN_LEN is the length of the largest access token that fits
+// within an InitRequest message.
+pub const MAX_ACCESS_TOKEN_LEN: usize = MAX_PAYLOAD_SIZE - 3;
+
 pub const MSG_TYPE_INIT: u32 = 1;
 
 pub const INIT_RESPONSE_TYPE_OK: u64 = 1;
@@ -137,6 +141,9 @@ fn get_varint(buf: &mut &[u8]) -> Option<u64> {
 
     for i in 0..10 {
         let b = *buf.get(i)?;
+        if i == 9 && b > 1 {
+            return None;
+        }
         ret |= ((b & 0x7f) as u64) << (7 * i);
         if b < 0x80 {
             *buf = &buf[i + 1..];
@@ -163,6 +170,10 @@ mod tests {
 
         assert_eq!(get_varint(&mut &[0x80u8][..]), None);
         assert_eq!(get_varint(&mut &[0xffu8; 11][..]), None);
+
+        let mut overflow = [0xffu8; 10];
+        overflow[9] = 0x02;
+        assert_eq!(get_varint(&mut &overflow[..]), None);
     }
 
     #[test]
@@ -180,7 +191,8 @@ mod tests {
         assert_eq!(&ret[11..], token.as_bytes());
 
         assert!(encode_init_request("").is_err());
-        assert!(encode_init_request(&"x".repeat(MAX_PAYLOAD_SIZE)).is_err());
+        assert!(encode_init_request(&"x".repeat(MAX_ACCESS_TOKEN_LEN)).is_ok());
+        assert!(encode_init_request(&"x".repeat(MAX_ACCESS_TOKEN_LEN + 1)).is_err());
     }
 
     #[test]

@@ -25,8 +25,13 @@ pub const DEFAULT_MTU: u32 = 1280;
 pub const MIN_MTU: u32 = 576;
 pub const MAX_MTU: u32 = 1500;
 pub const MAX_CONNECTION_MTU: u32 = 9000;
+pub const MIN_IPV6_MTU: u32 = 1280;
+// The QUICv0 Gateways drop the packets that exceed this MTU.
+pub const MAX_QUICV0_MTU: u32 = 1280;
 
 pub const DEFAULT_KEEPALIVE_SECONDS: u16 = 30;
+
+const DNS_SEARCH_DOMAIN_PREFIX: &str = "local.";
 
 pub const MAX_GATEWAYS: usize = 256;
 pub const MAX_GATEWAY_ADDRESSES: usize = 32;
@@ -56,11 +61,19 @@ pub enum DNSMode {
     Full,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keepalive {
+    Unset,
+    Disabled,
+    Seconds(u16),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GatewayWireGuard {
     pub public_key: [u8; 32],
     pub port: u16,
     pub keepalive_seconds: u16,
+    pub use_preshared_key: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,8 +99,9 @@ pub struct Config {
     pub l3_mode: L3Mode,
     pub mtu: u32,
     pub pref_mtu: u32,
-    pub keepalive_seconds: u16,
+    pub keepalive: Keepalive,
     pub private_key: Option<Zeroizing<[u8; 32]>>,
+    pub preshared_key_root: Option<Zeroizing<[u8; 32]>>,
     pub addresses: Vec<IpNetwork>,
     pub cidrs: Vec<IpNetwork>,
     pub gateways: Vec<Gateway>,
@@ -108,6 +122,21 @@ pub struct NetworkConfig {
     pub routes: Vec<IpNetwork>,
     pub dns: Option<DNSConfig>,
     pub mtu: u32,
+}
+
+impl NetworkConfig {
+    // is_equivalent ignores the order of the addresses and the routes since
+    // reconfiguring the network interface because of it disrupts the traffic.
+    pub fn is_equivalent(&self, other: &NetworkConfig) -> bool {
+        self.mtu == other.mtu
+            && self.dns == other.dns
+            && is_same_set(&self.addresses, &other.addresses)
+            && is_same_set(&self.routes, &other.routes)
+    }
+}
+
+fn is_same_set(a: &[IpNetwork], b: &[IpNetwork]) -> bool {
+    a.len() == b.len() && a.iter().all(|itm| b.contains(itm))
 }
 
 impl Config {
@@ -135,19 +164,19 @@ impl Config {
             DEFAULT_MTU
         };
 
-        ret.min(MAX_MTU)
+        match self.tunnel_mode {
+            TunnelMode::WireGuard => ret.min(MAX_MTU),
+            TunnelMode::QUICV0 => ret.min(MAX_QUICV0_MTU),
+        }
     }
 
-    pub fn get_keepalive_seconds(&self, gw: &GatewayWireGuard) -> u16 {
-        if self.keepalive_seconds != 0 {
-            return self.keepalive_seconds;
+    pub fn get_keepalive_seconds(&self, gw: &GatewayWireGuard) -> Option<u16> {
+        match self.keepalive {
+            Keepalive::Disabled => None,
+            Keepalive::Seconds(ret) => Some(ret),
+            Keepalive::Unset if gw.keepalive_seconds != 0 => Some(gw.keepalive_seconds),
+            Keepalive::Unset => Some(DEFAULT_KEEPALIVE_SECONDS),
         }
-
-        if gw.keepalive_seconds != 0 {
-            return gw.keepalive_seconds;
-        }
-
-        DEFAULT_KEEPALIVE_SECONDS
     }
 
     pub fn is_full_dns(&self) -> bool {
@@ -155,7 +184,7 @@ impl Config {
     }
 
     pub fn get_dns_search_domains(&self) -> Vec<String> {
-        vec![format!("local.{}", self.domain)]
+        vec![format!("{DNS_SEARCH_DOMAIN_PREFIX}{}", self.domain)]
     }
 
     pub fn get_cluster_dns_servers(&self) -> Vec<IpAddr> {
@@ -197,6 +226,19 @@ impl Config {
             ));
         }
 
+        if ret.mtu < MIN_IPV6_MTU && ret.addresses.iter().any(|addr| addr.is_ipv6()) {
+            return Err(Error::invalid_argument(format!(
+                "The MTU must be at least {MIN_IPV6_MTU} for IPv6: {}",
+                ret.mtu
+            )));
+        }
+
+        if let Some(route) = ret.routes.iter().find(|route| route.prefix() == 0) {
+            return Err(Error::invalid_argument(format!(
+                "The Cluster CIDR cannot be a default route: {route}"
+            )));
+        }
+
         if self.dns_mode == DNSMode::Disabled {
             return Ok(ret);
         }
@@ -204,6 +246,12 @@ impl Config {
         let servers = self.get_cluster_dns_servers();
         if servers.is_empty() {
             return Ok(ret);
+        }
+
+        for server in &servers {
+            if !ret.routes.iter().any(|route| route.contains(*server)) {
+                ret.routes.push(IpNetwork::from(*server));
+            }
         }
 
         ret.dns = Some(DNSConfig {
@@ -222,11 +270,21 @@ impl Config {
 }
 
 impl Gateway {
-    pub fn get_wireguard_endpoint(&self) -> Option<SocketAddr> {
-        let wg = self.wireguard.as_ref()?;
-        let addr = self.addresses.first()?;
+    pub fn get_wireguard_endpoints(&self) -> Vec<SocketAddr> {
+        match &self.wireguard {
+            Some(wg) => self.get_endpoints(wg.port),
+            None => Vec::new(),
+        }
+    }
 
-        Some(SocketAddr::new(*addr, wg.port))
+    // get_endpoints skips the addresses that can never be used.
+    pub fn get_endpoints(&self, port: u16) -> Vec<SocketAddr> {
+        self.addresses
+            .iter()
+            .map(|addr| addr.to_canonical())
+            .filter(|addr| !addr.is_unspecified() && !addr.is_multicast())
+            .map(|addr| SocketAddr::new(addr, port))
+            .collect()
     }
 }
 
@@ -312,6 +370,14 @@ pub fn parse_keepalive_seconds(arg: i32) -> Result<u16> {
     u16::try_from(arg).map_err(|_| Error::invalid_argument(format!("Invalid keepalive: {arg}")))
 }
 
+pub fn parse_keepalive(arg: i32) -> Result<Keepalive> {
+    match arg {
+        0 => Ok(Keepalive::Unset),
+        -1 => Ok(Keepalive::Disabled),
+        _ => parse_keepalive_seconds(arg).map(Keepalive::Seconds),
+    }
+}
+
 pub fn parse_mtu(arg: i32, max: u32) -> Result<u32> {
     if arg == 0 {
         return Ok(0);
@@ -333,7 +399,10 @@ pub fn canonicalize_domain(arg: &str) -> Result<String> {
         return Err(Error::invalid_argument("The Cluster domain is not set"));
     }
 
-    if ret.len() > MAX_DOMAIN_LEN || !ret.contains('.') || IpAddr::from_str(&ret).is_ok() {
+    if ret.len() + DNS_SEARCH_DOMAIN_PREFIX.len() > MAX_DOMAIN_LEN
+        || !ret.contains('.')
+        || IpAddr::from_str(&ret).is_ok()
+    {
         return Err(invalid_err());
     }
 
@@ -371,10 +440,10 @@ pub fn validate_hostname(arg: &str) -> Result<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
-    fn get_config() -> Config {
+    pub fn get_config() -> Config {
         Config {
             domain: "example.com".to_string(),
             tunnel_mode: TunnelMode::WireGuard,
@@ -382,8 +451,9 @@ mod tests {
             l3_mode: L3Mode::Both,
             mtu: 0,
             pref_mtu: 0,
-            keepalive_seconds: 0,
+            keepalive: Keepalive::Unset,
             private_key: Some(Zeroizing::new([1u8; 32])),
+            preshared_key_root: None,
             addresses: vec![
                 parse_prefix("10.0.0.5/32").unwrap(),
                 parse_prefix("fdee::5/128").unwrap(),
@@ -405,6 +475,7 @@ mod tests {
                     public_key: [2u8; 32],
                     port: 51820,
                     keepalive_seconds: 0,
+                    use_preshared_key: false,
                 }),
                 quicv0: None,
             }],
@@ -490,6 +561,9 @@ mod tests {
         cfg.pref_mtu = 0;
         cfg.mtu = 9000;
         assert_eq!(cfg.get_mtu(), MAX_MTU);
+
+        cfg.tunnel_mode = TunnelMode::QUICV0;
+        assert_eq!(cfg.get_mtu(), MAX_QUICV0_MTU);
     }
 
     #[test]
@@ -542,6 +616,54 @@ mod tests {
     }
 
     #[test]
+    fn test_get_network_config_validation() {
+        let mut cfg = get_config();
+        cfg.pref_mtu = 1200;
+        assert!(cfg.get_network_config().is_err());
+
+        cfg.l3_mode = L3Mode::V4;
+        assert_eq!(cfg.get_network_config().unwrap().mtu, 1200);
+
+        cfg.cidrs = vec![parse_prefix("0.0.0.0/0").unwrap()];
+        assert!(cfg.get_network_config().is_err());
+    }
+
+    #[test]
+    fn test_get_network_config_dns_routes() {
+        let mut cfg = get_config();
+        cfg.dns_servers = vec![
+            parse_ip("10.0.0.53").unwrap(),
+            parse_ip("10.9.0.53").unwrap(),
+        ];
+        assert_eq!(
+            cfg.get_network_config().unwrap().routes,
+            vec![
+                parse_prefix("10.0.0.0/16").unwrap(),
+                parse_prefix("fdee::/64").unwrap(),
+                parse_prefix("10.9.0.53/32").unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_is_equivalent() {
+        let cfg = get_config().get_network_config().unwrap();
+
+        let mut other = cfg.clone();
+        other.addresses.reverse();
+        other.routes.reverse();
+        assert_ne!(cfg, other);
+        assert!(cfg.is_equivalent(&other));
+
+        other.routes[0] = parse_prefix("10.2.0.0/16").unwrap();
+        assert!(!cfg.is_equivalent(&other));
+
+        let mut other = cfg.clone();
+        other.mtu += 1;
+        assert!(!cfg.is_equivalent(&other));
+    }
+
+    #[test]
     fn test_get_gateway_cidrs() {
         let mut cfg = get_config();
         let gw = cfg.gateways[0].clone();
@@ -552,23 +674,52 @@ mod tests {
             cfg.get_gateway_cidrs(&gw),
             vec![parse_prefix("fdee::/96").unwrap()]
         );
+    }
 
-        assert_eq!(
-            gw.get_wireguard_endpoint(),
-            Some("1.2.3.4:51820".parse().unwrap())
-        );
+    #[test]
+    fn test_get_wireguard_endpoints() {
+        let mut gw = get_config().gateways[0].clone();
+        gw.addresses = ["0.0.0.0", "1.2.3.4", "ff02::1", "::ffff:1.2.3.5", "fdee::1"]
+            .iter()
+            .map(|s| parse_ip(s).unwrap())
+            .collect();
+
+        let ret: Vec<String> = gw
+            .get_wireguard_endpoints()
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(ret, ["1.2.3.4:51820", "1.2.3.5:51820", "[fdee::1]:51820"]);
+
+        gw.wireguard = None;
+        assert!(gw.get_wireguard_endpoints().is_empty());
     }
 
     #[test]
     fn test_get_keepalive_seconds() {
         let mut cfg = get_config();
         let mut wg = cfg.gateways[0].wireguard.clone().unwrap();
-        assert_eq!(cfg.get_keepalive_seconds(&wg), DEFAULT_KEEPALIVE_SECONDS);
+        assert_eq!(
+            cfg.get_keepalive_seconds(&wg),
+            Some(DEFAULT_KEEPALIVE_SECONDS)
+        );
 
         wg.keepalive_seconds = 25;
-        assert_eq!(cfg.get_keepalive_seconds(&wg), 25);
+        assert_eq!(cfg.get_keepalive_seconds(&wg), Some(25));
 
-        cfg.keepalive_seconds = 10;
-        assert_eq!(cfg.get_keepalive_seconds(&wg), 10);
+        cfg.keepalive = Keepalive::Seconds(10);
+        assert_eq!(cfg.get_keepalive_seconds(&wg), Some(10));
+
+        cfg.keepalive = Keepalive::Disabled;
+        assert_eq!(cfg.get_keepalive_seconds(&wg), None);
+    }
+
+    #[test]
+    fn test_parse_keepalive() {
+        assert_eq!(parse_keepalive(0).unwrap(), Keepalive::Unset);
+        assert_eq!(parse_keepalive(-1).unwrap(), Keepalive::Disabled);
+        assert_eq!(parse_keepalive(25).unwrap(), Keepalive::Seconds(25));
+        assert!(parse_keepalive(-2).is_err());
+        assert!(parse_keepalive(65536).is_err());
     }
 }

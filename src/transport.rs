@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use quinn::crypto::rustls::QuicClientConfig;
 use tokio::sync::watch;
 
 use crate::config::{Config, TunnelMode};
@@ -23,13 +24,37 @@ use crate::network::NetworkState;
 use crate::profile::Profile;
 use crate::quicv0::QuicEngine;
 use crate::tun::Tun;
-use crate::wg::{self, WgDevice, WgEngine};
+use crate::wg::WgEngine;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransportStatus {
     pub gateways: u32,
     pub connected_gateways: u32,
+    // IsConnected is false whenever no Gateway is currently reachable.
+    pub is_connected: bool,
     pub err: Option<Error>,
+}
+
+impl Default for TransportStatus {
+    fn default() -> Self {
+        TransportStatus {
+            gateways: 0,
+            connected_gateways: 0,
+            is_connected: true,
+            err: None,
+        }
+    }
+}
+
+// TransportCtx is what the transports need from the tunnel. The transports
+// observe the underlying network by themselves.
+#[derive(Clone)]
+pub struct TransportCtx {
+    pub host: Arc<Host>,
+    pub profile: Profile,
+    pub tls: Arc<QuicClientConfig>,
+    pub network_rx: watch::Receiver<NetworkState>,
+    pub status_tx: watch::Sender<TransportStatus>,
 }
 
 pub enum Transport {
@@ -37,37 +62,11 @@ pub enum Transport {
     QUICV0(QuicEngine),
 }
 
-#[derive(Clone)]
-pub enum StatsSource {
-    None,
-    WireGuard(Arc<WgDevice>),
-}
-
-impl StatsSource {
-    pub async fn get_connected_gateways(&self) -> Option<u32> {
-        match self {
-            StatsSource::None => None,
-            StatsSource::WireGuard(device) => Some(wg::get_connected_gateways(device).await),
-        }
-    }
-}
-
 impl Transport {
-    pub async fn new(
-        host: Arc<Host>,
-        tun: Tun,
-        cfg: &Config,
-        profile: &Profile,
-        network: &NetworkState,
-        status_tx: watch::Sender<TransportStatus>,
-    ) -> Result<Transport> {
+    pub fn new(ctx: TransportCtx, tun: Tun, cfg: &Config) -> Result<Transport> {
         match cfg.tunnel_mode {
-            TunnelMode::WireGuard => Ok(Transport::WireGuard(
-                WgEngine::new(host, tun, cfg, profile, network, status_tx).await?,
-            )),
-            TunnelMode::QUICV0 => Ok(Transport::QUICV0(QuicEngine::new(
-                host, tun, cfg, profile, network, status_tx,
-            )?)),
+            TunnelMode::WireGuard => Ok(Transport::WireGuard(WgEngine::new(ctx, tun, cfg)?)),
+            TunnelMode::QUICV0 => Ok(Transport::QUICV0(QuicEngine::new(ctx, tun, cfg)?)),
         }
     }
 
@@ -78,16 +77,9 @@ impl Transport {
         }
     }
 
-    pub fn get_stats_source(&self) -> StatsSource {
+    pub fn update(&mut self, cfg: &Config) -> Result<()> {
         match self {
-            Transport::WireGuard(e) => StatsSource::WireGuard(e.device()),
-            Transport::QUICV0(_) => StatsSource::None,
-        }
-    }
-
-    pub async fn update(&mut self, cfg: &Config) -> Result<()> {
-        match self {
-            Transport::WireGuard(e) => e.update(cfg).await,
+            Transport::WireGuard(e) => e.update(cfg),
             Transport::QUICV0(e) => {
                 e.update(cfg);
                 Ok(())
@@ -95,13 +87,11 @@ impl Transport {
         }
     }
 
-    pub async fn set_network(&mut self, network: &NetworkState) -> Result<()> {
+    // wait_closed waits until the transport unexpectedly exits.
+    pub async fn wait_closed(&mut self) {
         match self {
-            Transport::WireGuard(e) => e.set_network(network).await,
-            Transport::QUICV0(e) => {
-                e.set_network(network);
-                Ok(())
-            }
+            Transport::WireGuard(e) => e.wait_closed().await,
+            Transport::QUICV0(e) => e.wait_closed().await,
         }
     }
 

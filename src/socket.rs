@@ -14,11 +14,8 @@
 
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::fd::{AsFd, AsRawFd};
-use std::sync::Arc;
+use std::os::fd::AsRawFd;
 
-use gotatun::udp::socket::{UdpSocket, UdpSocketFactory};
-use gotatun::udp::{UdpTransportFactory, UdpTransportFactoryParams};
 use socket2::{Domain, Protocol, Socket, Type};
 use tracing::debug;
 
@@ -30,22 +27,17 @@ use crate::profile::Profile;
 // whenever the host requires so. It falls back to an IPv4-only socket
 // whenever IPv6 is unavailable.
 pub fn bind_udp(host: &Host, profile: &Profile) -> Result<std::net::UdpSocket> {
-    let sock = match new_udp_socket(Domain::IPV6) {
-        Ok(sock) => {
-            sock.set_only_v6(false).map_err(|e| {
-                Error::platform(format!("Could not create a dual-stack UDP socket: {e}"))
-            })?;
-            (sock, SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)))
-        }
+    let sock = match do_bind_udp(Domain::IPV6) {
+        Ok(sock) => sock,
         Err(err) => {
-            debug!("Could not create an IPv6 UDP socket: {err}. Falling back to IPv4");
-            let sock = new_udp_socket(Domain::IPV4)
-                .map_err(|e| Error::platform(format!("Could not create a UDP socket: {e}")))?;
-            (sock, SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
+            debug!("Could not bind a dual-stack UDP socket: {err}. Falling back to IPv4");
+            do_bind_udp(Domain::IPV4).map_err(|e| {
+                Error::platform(format!(
+                    "Could not bind a UDP socket: {e}. The dual-stack socket: {err}"
+                ))
+            })?
         }
     };
-
-    let (sock, addr) = sock;
 
     host.protect_socket(sock.as_raw_fd())?;
 
@@ -59,13 +51,25 @@ pub fn bind_udp(host: &Host, profile: &Profile) -> Result<std::net::UdpSocket> {
         }
     }
 
-    sock.bind(&addr.into())
-        .map_err(|e| Error::platform(format!("Could not bind the UDP socket: {e}")))?;
-
     Ok(sock.into())
 }
 
-fn new_udp_socket(domain: Domain) -> io::Result<Socket> {
+fn do_bind_udp(domain: Domain) -> io::Result<Socket> {
+    let ret = new_udp_socket(domain)?;
+
+    let addr = if domain == Domain::IPV6 {
+        ret.set_only_v6(false)?;
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+    } else {
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+    };
+
+    ret.bind(&addr.into())?;
+
+    Ok(ret)
+}
+
+pub fn new_udp_socket(domain: Domain) -> io::Result<Socket> {
     let ret = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
     ret.set_nonblocking(true)?;
     ret.set_cloexec(true)?;
@@ -73,39 +77,9 @@ fn new_udp_socket(domain: Domain) -> io::Result<Socket> {
     Ok(ret)
 }
 
-// ProtectedUdpFactory creates the UDP sockets of the WireGuard device and
-// excludes them from the tunnel whenever the host requires so.
-pub struct ProtectedUdpFactory {
-    inner: UdpSocketFactory,
-    host: Arc<Host>,
-}
-
-impl ProtectedUdpFactory {
-    pub fn new(host: Arc<Host>, profile: &Profile) -> ProtectedUdpFactory {
-        ProtectedUdpFactory {
-            inner: UdpSocketFactory {
-                recv_buffer_size: profile.udp_buffer_size,
-                send_buffer_size: profile.udp_buffer_size,
-            },
-            host,
-        }
-    }
-}
-
-impl UdpTransportFactory for ProtectedUdpFactory {
-    type Send = UdpSocket;
-    type Recv = UdpSocket;
-
-    async fn bind(
-        &mut self,
-        params: &UdpTransportFactoryParams,
-    ) -> io::Result<(Self::Send, Self::Recv)> {
-        let (tx, rx) = self.inner.bind(params).await?;
-
-        self.host
-            .protect_socket(tx.as_fd().as_raw_fd())
-            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
-
-        Ok((tx, rx))
+pub fn get_domain(addr: &SocketAddr) -> Domain {
+    match addr {
+        SocketAddr::V4(_) => Domain::IPV4,
+        SocketAddr::V6(_) => Domain::IPV6,
     }
 }

@@ -12,83 +12,56 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cell::RefCell;
 use std::fmt::{self, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Weak};
 
+use tracing::dispatcher::{self, DefaultGuard, Dispatch};
 use tracing_core::field::{Field, Visit};
 use tracing_core::span::{Attributes, Id, Record};
-use tracing_core::subscriber::Interest;
 use tracing_core::{Event, Level, LevelFilter, Metadata, Subscriber};
 
 use crate::host::{Host, LogLevel};
 
 const OWN_TARGET: &str = "octelium";
 
-struct Sink {
-    id: u64,
-    host: Weak<Host>,
-    level: LogLevel,
+thread_local! {
+    static GUARD: RefCell<Option<DefaultGuard>> = const { RefCell::new(None) };
 }
 
-struct Router {
-    next_id: AtomicU64,
-    sinks: RwLock<Vec<Sink>>,
+// Logger sends the logs of a single tunnel to its host. It is only installed
+// for the threads of the tunnel so that it never interferes with the logs of
+// the process that embeds liboctelium.
+#[derive(Clone)]
+pub struct Logger {
+    dispatch: Dispatch,
 }
 
-static ROUTER: OnceLock<Arc<Router>> = OnceLock::new();
+impl Logger {
+    pub fn new(host: &Arc<Host>) -> Logger {
+        Logger {
+            dispatch: Dispatch::new(HostSubscriber {
+                host: Arc::downgrade(host),
+                level: host.get_log_level(),
+            }),
+        }
+    }
 
-pub struct Registration {
-    id: u64,
-}
+    // install uses the logger until the current thread exits.
+    pub fn install(&self) {
+        let guard = dispatcher::set_default(&self.dispatch);
+        GUARD.with(|g| *g.borrow_mut() = Some(guard));
+    }
 
-impl Drop for Registration {
-    fn drop(&mut self) {
-        let Some(router) = ROUTER.get() else {
-            return;
-        };
-
-        router
-            .sinks
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|s| s.id != self.id);
-
-        tracing_core::callsite::rebuild_interest_cache();
+    // run uses the logger while f is running.
+    pub fn run<T>(&self, f: impl FnOnce() -> T) -> T {
+        dispatcher::with_default(&self.dispatch, f)
     }
 }
 
-pub fn register(host: &Arc<Host>) -> Registration {
-    let router = ROUTER.get_or_init(|| {
-        let ret = Arc::new(Router {
-            next_id: AtomicU64::new(0),
-            sinks: RwLock::new(Vec::new()),
-        });
-
-        let _ = tracing::subscriber::set_global_default(RouterSubscriber { r: ret.clone() });
-
-        ret
-    });
-
-    let id = router.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-
-    router
-        .sinks
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(Sink {
-            id,
-            host: Arc::downgrade(host),
-            level: host.get_log_level(),
-        });
-
-    tracing_core::callsite::rebuild_interest_cache();
-
-    Registration { id }
-}
-
-struct RouterSubscriber {
-    r: Arc<Router>,
+struct HostSubscriber {
+    host: Weak<Host>,
+    level: LogLevel,
 }
 
 fn is_enabled(meta: &Metadata<'_>, level: LogLevel) -> bool {
@@ -114,39 +87,18 @@ fn get_log_level(level: &Level) -> Option<LogLevel> {
     }
 }
 
-impl Subscriber for RouterSubscriber {
-    fn register_callsite(&self, _meta: &'static Metadata<'static>) -> Interest {
-        Interest::sometimes()
-    }
-
+impl Subscriber for HostSubscriber {
     fn enabled(&self, meta: &Metadata<'_>) -> bool {
-        if meta.is_span() {
-            return false;
-        }
-
-        self.r
-            .sinks
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .any(|s| is_enabled(meta, s.level))
+        !meta.is_span() && is_enabled(meta, self.level)
     }
 
     fn max_level_hint(&self) -> Option<LevelFilter> {
-        let sinks = self.r.sinks.read().unwrap_or_else(|e| e.into_inner());
-
-        let ret = sinks
-            .iter()
-            .map(|s| s.level)
-            .min()
-            .map(|level| match level {
-                LogLevel::Debug => LevelFilter::DEBUG,
-                LogLevel::Info => LevelFilter::INFO,
-                LogLevel::Warn => LevelFilter::WARN,
-                LogLevel::Error => LevelFilter::ERROR,
-            });
-
-        Some(ret.unwrap_or(LevelFilter::OFF))
+        Some(match self.level {
+            LogLevel::Debug => LevelFilter::DEBUG,
+            LogLevel::Info => LevelFilter::INFO,
+            LogLevel::Warn => LevelFilter::WARN,
+            LogLevel::Error => LevelFilter::ERROR,
+        })
     }
 
     fn new_span(&self, _span: &Attributes<'_>) -> Id {
@@ -158,25 +110,10 @@ impl Subscriber for RouterSubscriber {
     fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
 
     fn event(&self, event: &Event<'_>) {
-        let meta = event.metadata();
-        let Some(level) = get_log_level(meta.level()) else {
-            return;
-        };
-
-        let mut message = None;
-
-        let sinks = self.r.sinks.read().unwrap_or_else(|e| e.into_inner());
-        for sink in sinks.iter() {
-            if !is_enabled(meta, sink.level) {
-                continue;
-            }
-
-            let Some(host) = sink.host.upgrade() else {
-                continue;
-            };
-
-            let message = message.get_or_insert_with(|| format_event(event));
-            host.send_log(level, message.clone());
+        if let Some(level) = get_log_level(event.metadata().level())
+            && let Some(host) = self.host.upgrade()
+        {
+            host.send_log(level, format_event(event));
         }
     }
 

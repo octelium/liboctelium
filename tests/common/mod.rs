@@ -85,13 +85,27 @@ impl TestHost {
             platform: OCTELIUM_PLATFORM_HOST,
             log_level: OCTELIUM_LOG_LEVEL_DEBUG,
             device_name: std::ptr::null(),
+            root_certs: std::ptr::null(),
+            insecure_tls: 0,
         }
     }
 
     pub fn new_tunnel(self: &Arc<Self>) -> TunnelGuard {
-        let opts = self.get_opts();
+        self.new_tunnel_with_opts(&self.get_opts())
+    }
+
+    // new_insecure_tunnel accepts the self-signed certificates of the test
+    // Gateways.
+    pub fn new_insecure_tunnel(self: &Arc<Self>) -> TunnelGuard {
+        self.new_tunnel_with_opts(&octelium_tunnel_opts_t {
+            insecure_tls: 1,
+            ..self.get_opts()
+        })
+    }
+
+    pub fn new_tunnel_with_opts(self: &Arc<Self>, opts: &octelium_tunnel_opts_t) -> TunnelGuard {
         let mut tunnel = 0;
-        let ret = unsafe { octelium_tunnel_new(OCTELIUM_ABI_VERSION, &opts, &mut tunnel) };
+        let ret = unsafe { octelium_tunnel_new(OCTELIUM_ABI_VERSION, opts, &mut tunnel) };
         assert_eq!(ret, OCTELIUM_OK, "{}", get_last_error());
         self.tunnel.store(tunnel, Ordering::SeqCst);
         TunnelGuard(tunnel)
@@ -339,16 +353,30 @@ impl TunPair {
 
     // wait_recv waits for the given packet while skipping the stale ones.
     pub fn wait_recv(&self, pkt: &[u8], timeout: Duration) -> bool {
+        self.wait_recv_with(|got| got == pkt, timeout)
+    }
+
+    pub fn wait_recv_with(&self, f: impl Fn(&[u8]) -> bool, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
             match self.try_recv(remaining) {
-                Some(got) if got == pkt => return true,
+                Some(got) if f(&got) => return true,
                 Some(_) => continue,
                 None => return false,
             }
         }
         false
     }
+}
+
+// is_ipv4_udp_packet returns whether the packet has the given UDP payload
+// regardless of the other fields of its headers.
+pub fn is_ipv4_udp_packet(pkt: &[u8], src: [u8; 4], dst: [u8; 4], payload: &[u8]) -> bool {
+    pkt.len() == 28 + payload.len()
+        && pkt[9] == 17
+        && pkt[12..16] == src
+        && pkt[16..20] == dst
+        && &pkt[28..] == payload
 }
 
 pub fn get_ipv4_udp_packet(src: [u8; 4], dst: [u8; 4], payload: &[u8]) -> Vec<u8> {
@@ -395,6 +423,7 @@ pub struct GatewaySpec {
     pub addresses: Vec<String>,
     pub cidrs: Vec<String>,
     pub wireguard: Option<(String, i32)>,
+    pub use_preshared_key: bool,
     pub quicv0: Option<i32>,
 }
 
@@ -405,7 +434,9 @@ pub struct ConfigSpec {
     pub l3_mode: u32,
     pub mtu: i32,
     pub pref_mtu: i32,
+    pub keepalive_seconds: i32,
     pub key: Option<[u8; 32]>,
+    pub preshared_key_root: Vec<u8>,
     pub addresses: Vec<(String, String)>,
     pub cidr: (String, String),
     pub dns_servers: Vec<String>,
@@ -459,6 +490,7 @@ impl ConfigSpec {
                     public_key: cstr(k),
                     port: *port,
                     keepalive_seconds: 0,
+                    use_preshared_key: gw.use_preshared_key as u8,
                 })
             });
 
@@ -513,6 +545,8 @@ impl ConfigSpec {
             l3_mode: self.l3_mode,
             x25519_key: key.as_ptr(),
             x25519_key_len: if self.key.is_some() { 32 } else { 0 },
+            wireguard_preshared_key_root: self.preshared_key_root.as_ptr(),
+            wireguard_preshared_key_root_len: self.preshared_key_root.len(),
             addresses: addresses.as_ptr(),
             addresses_len: addresses.len(),
             gateways: gateways.as_ptr(),
@@ -526,7 +560,7 @@ impl ConfigSpec {
             tunnel_mode: self.tunnel_mode,
             dns_mode: self.dns_mode,
             mtu: self.pref_mtu,
-            keepalive_seconds: 0,
+            keepalive_seconds: self.keepalive_seconds,
         };
 
         let cfg = octelium_config_t {
@@ -551,7 +585,9 @@ pub fn get_config_spec(tunnel_mode: u32, gateways: Vec<GatewaySpec>) -> ConfigSp
         l3_mode: OCTELIUM_L3_MODE_BOTH,
         mtu: 1280,
         pref_mtu: 0,
+        keepalive_seconds: 0,
         key: Some([1u8; 32]),
+        preshared_key_root: Vec::new(),
         addresses: vec![("10.200.0.2/32".to_string(), "fdee:200::2/128".to_string())],
         cidr: ("10.100.0.0/16".to_string(), "fdee:100::/64".to_string()),
         dns_servers: vec!["10.100.0.53".to_string()],

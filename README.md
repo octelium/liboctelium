@@ -17,7 +17,7 @@ Host                        Kotlin (Android), Swift (iOS), Go (desktop)
         │ C ABI: complete desired Connection state, network state
         ▼
 liboctelium                 liboctelium.so / liboctelium.a (Rust)
-                            reconciliation, TUN packet I/O, WireGuard (GotaTun),
+                            reconciliation, TUN packet I/O, WireGuard,
                             QUICv0 (Quinn), Gateway reconnects, statistics
         │ OCTELIUM_REQUEST_APPLY_NETWORK_CONFIG  (HOST platform mode)
         ▼
@@ -47,21 +47,35 @@ The rule that the whole library follows is:
   utun descriptor of the packet tunnel provider by itself. In the `NATIVE` platform mode
   (currently Linux), liboctelium creates the TUN device and sets its addresses and routes via
   netlink and its DNS via systemd-resolved.
+* The WireGuard transport is a single task that owns the UDP socket, the TUN device and the state
+  of every Gateway. It is built on top of the sans-IO WireGuard state machine of GotaTun. It has
+  no periodic timers: it only wakes up for a packet or for the earliest deadline of a Gateway and
+  the persistent keepalives of all the Gateways are sent together. The preshared keys are derived
+  from `wireguard_preshared_key_root` for the Gateways that use them.
 * The QUICv0 transport asks the host for the current short-lived access token whenever it
-  (re)connects to a Gateway. A host that has to authenticate again completes the request with
+  (re)connects to a Gateway. The Gateways that connect at the same time share the same token. A
+  host that has to authenticate again completes the request with
   `OCTELIUM_ERR_UNAUTHENTICATED` which is reported via the tunnel state. The QUICv0 init messages
   are the only protobuf messages of the library and they are encoded manually.
 * The host reports the underlying network via `octelium_tunnel_set_network_state`. liboctelium
   suspends its transport while no network is available and rebinds it whenever the network
-  changes. The network is never polled.
+  changes: the WireGuard sessions are kept and the QUICv0 connections are migrated. Reporting the
+  same network again (e.g. once the device wakes up) verifies that the Gateways are still
+  reachable. The network is never polled.
+* Every address of a Gateway is used. The addresses that have a route are tried first, the IPv4
+  addresses are synthesized for NAT64 networks on iOS and the next address is tried whenever the
+  current one does not respond.
+* Once the TUN device has been established, a failure to apply the network configuration or to use
+  the device is retried by liboctelium itself. A failure to establish it for the first time is
+  reported as `OCTELIUM_STATE_FAILED` and it is up to the host to retry.
 * The transport sockets can be excluded from the tunnel via the optional `protect_socket`
   callback (i.e. `VpnService.protect` on Android).
 * All the callbacks are invoked sequentially from a single liboctelium thread.
   `octelium_tunnel_free` is a strong barrier: no callback is invoked once it returns and all
   the pending requests are abandoned. The WireGuard private key and the access tokens are kept
   in zeroizing memory.
-* The internal resource limits (QUIC windows, datagram queues, threads) are selected per
-  target. iOS uses the most constrained profile.
+* The internal resource limits (threads, packet pools, socket and datagram buffers) are selected
+  per target. iOS uses the most constrained profile.
 
 ## Building
 
@@ -84,13 +98,15 @@ cargo test
 
 The tests include end-to-end WireGuard and QUICv0 tunnels against local Gateways and a check of
 the layout of every C struct of `include/octelium.h` against its Rust counterpart. The native
-Linux platform test creates a real TUN device and requires a dedicated network namespace:
+Linux platform test creates a real TUN device and the interoperability test uses the WireGuard
+implementation of the Linux kernel. Each of them requires a dedicated network namespace:
 
 ```bash
 unshare -rn cargo test --test native_linux -- --ignored
+unshare -rn cargo test --test wireguard_linux -- --ignored
 ```
 
 ## License
 
-Apache 2.0. The WireGuard implementation, [GotaTun](https://github.com/mullvad/gotatun), is
+Apache 2.0. The WireGuard state machine, [GotaTun](https://github.com/mullvad/gotatun), is
 licensed under MPL-2.0.

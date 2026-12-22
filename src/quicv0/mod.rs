@@ -15,40 +15,66 @@
 mod msg;
 mod tls;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use ipnetwork::IpNetwork;
-use quinn::crypto::rustls::QuicClientConfig;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
+use zeroize::Zeroizing;
 
-use crate::config::{Config, Gateway};
+use crate::clock::SuspendDetector;
+use crate::config::{Config, Gateway, MAX_QUICV0_MTU};
 use crate::errors::{Code, Error, Result};
-use crate::host::{Host, Request, Response, lock};
-use crate::network::{NetworkState, NetworkWatcher};
-use crate::profile::Profile;
+use crate::host::{Request, Response, lock};
+use crate::network::{get_backoff, get_reconnect_backoff, wait_reconnect};
+use crate::resolve::Resolver;
+use crate::routes::RouteTable;
 use crate::socket::bind_udp;
-use crate::transport::TransportStatus;
-use crate::tun::{Tun, get_destination};
+use crate::transport::{TransportCtx, TransportStatus};
+use crate::tun::{IpPacket, PACKET_BUF_SIZE, Tun};
 
-const PACKET_BUF_SIZE: usize = 4096;
-const READ_BUF_SIZE: usize = 64 * 1024;
-
-const MIN_PACKET_SIZE: usize = 20;
+pub use msg::MAX_ACCESS_TOKEN_LEN;
+pub use tls::{TLSOpts, get_client_config};
 
 const DEFAULT_KEEPALIVE: Duration = Duration::from_secs(30);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-const INITIAL_MTU: u16 = 1280;
+
+// INITIAL_MTU is enough for a datagram that carries a packet of the largest
+// supported MTU.
+const INITIAL_MTU: u16 = 1350;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+// The timeout of an address whenever there are other ones to be tried.
+const CONNECT_TIMEOUT_NEXT: Duration = Duration::from_secs(4);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
+// The timeout of resolving the hostname whenever the addresses are known.
+const RESOLVE_TIMEOUT_ADDRS: Duration = Duration::from_secs(3);
 const ACCESS_TOKEN_TIMEOUT: Duration = Duration::from_secs(30);
+const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
+
+// An access token is shared by the Gateways that connect at the same time.
+const ACCESS_TOKEN_TTL: Duration = Duration::from_secs(5);
+
+// The time to wait for a packet of the Gateway after the endpoint is rebound.
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(3);
+
+// The Gateway closes the connection if the device is suspended for longer.
+const SUSPEND_TIMEOUT: Duration = Duration::from_secs(25);
+
+// The backoff is only reset once a connection has been up for this period.
+const STABLE_PERIOD: Duration = Duration::from_secs(10);
+
+const UNAUTHENTICATED_BACKOFF_MIN: Duration = Duration::from_secs(15);
+const UNAUTHENTICATED_BACKOFF_MAX: Duration = Duration::from_secs(300);
+
+const MAX_READS: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GatewayConfig {
@@ -62,10 +88,13 @@ struct GatewayConfig {
 
 impl GatewayConfig {
     fn requires_reconnect(&self, other: &GatewayConfig) -> bool {
+        let get_addrs =
+            |cfg: &GatewayConfig| -> HashSet<IpAddr> { cfg.addresses.iter().copied().collect() };
+
         self.hostname != other.hostname
-            || self.addresses != other.addresses
             || self.port != other.port
             || self.keepalive_seconds != other.keepalive_seconds
+            || get_addrs(self) != get_addrs(other)
     }
 }
 
@@ -75,8 +104,11 @@ struct GatewayConn {
 }
 
 impl GatewayConn {
-    fn get(&self) -> Option<quinn::Connection> {
-        self.conn.read().unwrap_or_else(|e| e.into_inner()).clone()
+    fn is_connected(&self) -> bool {
+        self.conn
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
     }
 
     fn set(&self, conn: Option<quinn::Connection>) {
@@ -86,11 +118,13 @@ impl GatewayConn {
     fn set_err(&self, err: Option<Error>) {
         *lock(&self.err) = err;
     }
-}
 
-struct Route {
-    cidr: IpNetwork,
-    gw: Arc<GatewayConn>,
+    fn send(&self, pkt: Bytes) -> bool {
+        match &*self.conn.read().unwrap_or_else(|e| e.into_inner()) {
+            Some(conn) => conn.send_datagram(pkt).is_ok(),
+            None => false,
+        }
+    }
 }
 
 struct QuicGateway {
@@ -100,67 +134,72 @@ struct QuicGateway {
     task: JoinHandle<()>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Epoch {
+    // Binds is incremented whenever the endpoint is rebound.
+    binds: u64,
+    // Resets is incremented whenever all the connections must be replaced.
+    resets: u64,
+    // Retries is incremented whenever the pending backoffs must be skipped.
+    retries: u64,
+}
+
+struct AccessToken {
+    ret: Result<Arc<Zeroizing<String>>>,
+    created_at: Instant,
+}
+
 struct EngineCtx {
-    host: Arc<Host>,
+    ctx: TransportCtx,
     tun: Tun,
-    profile: Profile,
     endpoint: quinn::Endpoint,
-    tls: Arc<QuicClientConfig>,
-    routes: RwLock<Vec<Route>>,
+    routes: RwLock<RouteTable<Arc<GatewayConn>>>,
     gws: Mutex<Vec<Arc<GatewayConn>>>,
-    network_tx: watch::Sender<NetworkState>,
-    status_tx: watch::Sender<TransportStatus>,
+    access_token: tokio::sync::Mutex<Option<AccessToken>>,
+    epoch_tx: watch::Sender<Epoch>,
+    suspend: Mutex<SuspendDetector>,
 }
 
 pub struct QuicEngine {
     ctx: Arc<EngineCtx>,
     gws: HashMap<String, QuicGateway>,
     reader: JoinHandle<()>,
+    watcher: JoinHandle<()>,
     cancel: CancellationToken,
 }
 
 impl QuicEngine {
-    pub fn new(
-        host: Arc<Host>,
-        tun: Tun,
-        cfg: &Config,
-        profile: &Profile,
-        network: &NetworkState,
-        status_tx: watch::Sender<TransportStatus>,
-    ) -> Result<QuicEngine> {
+    pub fn new(ctx: TransportCtx, tun: Tun, cfg: &Config) -> Result<QuicEngine> {
         debug!("Creating a new QUIC engine");
 
-        let sock = bind_udp(&host, profile)?;
+        let sock = bind_udp(&ctx.host, &ctx.profile)?;
         let runtime = quinn::default_runtime()
             .ok_or_else(|| Error::internal("Could not find the async runtime"))?;
 
         let endpoint = quinn::Endpoint::new(quinn::EndpointConfig::default(), None, sock, runtime)
             .map_err(|e| Error::transport(format!("Could not create the QUIC endpoint: {e}")))?;
 
-        let tls = tls::get_client_config(tls::is_insecure())?;
-
-        let (network_tx, _) = watch::channel(network.clone());
-
         let ctx = Arc::new(EngineCtx {
-            host,
+            ctx,
             tun: tun.clone(),
-            profile: profile.clone(),
             endpoint,
-            tls,
-            routes: RwLock::new(Vec::new()),
+            routes: RwLock::new(RouteTable::default()),
             gws: Mutex::new(Vec::new()),
-            network_tx,
-            status_tx,
+            access_token: tokio::sync::Mutex::new(None),
+            epoch_tx: watch::Sender::new(Epoch::default()),
+            suspend: Mutex::new(SuspendDetector::new()),
         });
 
         let cancel = CancellationToken::new();
 
         let reader = tokio::spawn(run_tun_read_loop(ctx.clone(), tun, cancel.clone()));
+        let watcher = tokio::spawn(run_network_loop(ctx.clone(), cancel.clone()));
 
         let mut ret = QuicEngine {
             ctx,
             gws: HashMap::new(),
             reader,
+            watcher,
             cancel,
         };
 
@@ -172,85 +211,59 @@ impl QuicEngine {
     }
 
     pub fn update(&mut self, cfg: &Config) {
-        let mut desired: HashMap<String, GatewayConfig> = HashMap::new();
+        let mut desired: Vec<GatewayConfig> = Vec::new();
         for gw in &cfg.gateways {
             match get_gateway_config(cfg, gw) {
-                Some(gw) => {
-                    desired.insert(gw.id.clone(), gw);
-                }
+                Some(gw) => desired.push(gw),
                 None => debug!("Skipping Gateway without QUICv0 info: {}", gw.id),
             }
         }
 
-        let ids: Vec<String> = self.gws.keys().cloned().collect();
-        for id in ids {
-            let remove = match desired.get(&id) {
-                None => true,
-                Some(gw) => self.gws[&id].cfg.requires_reconnect(gw),
-            };
-
-            if remove {
+        self.gws.retain(|id, gw| {
+            let keep = desired
+                .iter()
+                .any(|cfg| cfg.id == *id && !gw.cfg.requires_reconnect(cfg));
+            if !keep {
                 debug!("Removing QUIC gw: {id}");
-                if let Some(gw) = self.gws.remove(&id) {
-                    gw.close();
-                }
+                gw.close();
             }
-        }
+            keep
+        });
 
-        for (id, gw_cfg) in desired {
-            match self.gws.get_mut(&id) {
-                Some(gw) => {
-                    gw.cfg = gw_cfg;
-                }
-                None => {
-                    debug!("Adding QUIC gw: {id}");
-                    let gw = QuicGateway::new(self.ctx.clone(), gw_cfg);
-                    self.gws.insert(id, gw);
-                }
+        self.ctx.reset_access_token();
+
+        let gateways = desired.len();
+        let mut routes = RouteTable::default();
+        let mut conns = Vec::with_capacity(gateways);
+
+        for gw_cfg in desired {
+            let id = gw_cfg.id.clone();
+
+            let gw = self.gws.entry(id).or_insert_with_key(|id| {
+                debug!("Adding QUIC gw: {id}");
+                QuicGateway::new(self.ctx.clone(), gw_cfg.clone(), gateways)
+            });
+
+            for cidr in &gw_cfg.cidrs {
+                routes.insert(cidr, gw.conn.clone());
             }
+            conns.push(gw.conn.clone());
+            gw.cfg = gw_cfg;
         }
-
-        self.rebuild_routes();
-    }
-
-    fn rebuild_routes(&self) {
-        let mut routes: Vec<Route> = Vec::new();
-        for gw in self.gws.values() {
-            for cidr in &gw.cfg.cidrs {
-                routes.push(Route {
-                    cidr: *cidr,
-                    gw: gw.conn.clone(),
-                });
-            }
-        }
-
-        routes.sort_by_key(|r| std::cmp::Reverse(r.cidr.prefix()));
 
         *self.ctx.routes.write().unwrap_or_else(|e| e.into_inner()) = routes;
-        *lock(&self.ctx.gws) = self.gws.values().map(|gw| gw.conn.clone()).collect();
+        *lock(&self.ctx.gws) = conns;
 
+        self.ctx.epoch_tx.send_modify(|epoch| epoch.retries += 1);
         self.ctx.update_status();
     }
 
-    pub fn set_network(&self, network: &NetworkState) {
-        let cur = self.ctx.network_tx.borrow().clone();
-        if cur == *network {
-            return;
+    // wait_closed waits until the engine unexpectedly exits.
+    pub async fn wait_closed(&mut self) {
+        tokio::select! {
+            _ = &mut self.reader => {}
+            _ = &mut self.watcher => {}
         }
-
-        if network.is_available && network.generation != cur.generation {
-            debug!("The underlying network has changed. Rebinding the QUIC endpoint");
-            match bind_udp(&self.ctx.host, &self.ctx.profile) {
-                Ok(sock) => {
-                    if let Err(err) = self.ctx.endpoint.rebind(sock) {
-                        warn!("Could not rebind the QUIC endpoint: {err}");
-                    }
-                }
-                Err(err) => warn!("Could not create a new QUIC socket: {err}"),
-            }
-        }
-
-        self.ctx.network_tx.send_replace(network.clone());
     }
 
     pub async fn stop(mut self) {
@@ -263,18 +276,21 @@ impl QuicEngine {
             let _ = gw.task.await;
         }
 
-        let _ = (&mut self.reader).await;
+        for task in [self.reader, self.watcher] {
+            if !task.is_finished() {
+                let _ = task.await;
+            }
+        }
 
         self.ctx.endpoint.close(0u32.into(), b"");
-        let _ =
-            tokio::time::timeout(Duration::from_millis(500), self.ctx.endpoint.wait_idle()).await;
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, self.ctx.endpoint.wait_idle()).await;
 
         debug!("QUIC engine closed");
     }
 }
 
 impl QuicGateway {
-    fn new(ctx: Arc<EngineCtx>, cfg: GatewayConfig) -> QuicGateway {
+    fn new(ctx: Arc<EngineCtx>, cfg: GatewayConfig, gateways: usize) -> QuicGateway {
         let conn = Arc::new(GatewayConn {
             conn: RwLock::new(None),
             err: Mutex::new(None),
@@ -282,7 +298,21 @@ impl QuicGateway {
 
         let cancel = CancellationToken::new();
 
-        let task = tokio::spawn(run_gateway(ctx, conn.clone(), cfg.clone(), cancel.clone()));
+        let task = tokio::spawn({
+            let runner = GatewayRunner {
+                ctx,
+                gw: conn.clone(),
+                cfg: cfg.clone(),
+                gateways,
+            };
+            let cancel = cancel.clone();
+            async move {
+                tokio::select! {
+                    _ = cancel.cancelled() => {}
+                    _ = runner.run() => {}
+                }
+            }
+        });
 
         QuicGateway {
             cfg,
@@ -295,18 +325,34 @@ impl QuicGateway {
     fn close(&self) {
         debug!("Closing gw: {}", self.cfg.id);
         self.cancel.cancel();
-        if let Some(conn) = self.conn.get() {
+
+        let conn = self
+            .conn
+            .conn
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(conn) = conn {
             conn.close(0u32.into(), b"");
         }
-        self.conn.set(None);
     }
 }
 
 impl EngineCtx {
-    fn get_conn(&self, dst: &IpAddr) -> Option<quinn::Connection> {
-        let routes = self.routes.read().unwrap_or_else(|e| e.into_inner());
-        let route = routes.iter().find(|r| r.cidr.contains(*dst))?;
-        route.gw.get()
+    fn get_gateway(&self, ip: &IpAddr) -> Option<Arc<GatewayConn>> {
+        self.routes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(ip)
+            .cloned()
+    }
+
+    fn is_owner(&self, gw: &Arc<GatewayConn>, ip: &IpAddr) -> bool {
+        self.routes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(ip)
+            .is_some_and(|owner| Arc::ptr_eq(owner, gw))
     }
 
     fn update_status(&self) {
@@ -318,14 +364,24 @@ impl EngineCtx {
         };
 
         for gw in gws.iter() {
-            if gw.get().is_some() {
+            if gw.is_connected() {
                 ret.connected_gateways += 1;
-            } else if let Some(err) = lock(&gw.err).clone() {
-                ret.err = Some(err);
+                continue;
+            }
+
+            let err = lock(&gw.err).clone();
+            let is_unauthenticated = |err: &Option<Error>| {
+                err.as_ref()
+                    .is_some_and(|e| e.code() == Code::Unauthenticated)
+            };
+            if ret.err.is_none() || (is_unauthenticated(&err) && !is_unauthenticated(&ret.err)) {
+                ret.err = err;
             }
         }
 
-        self.status_tx.send_if_modified(|cur| {
+        ret.is_connected = ret.gateways == 0 || ret.connected_gateways > 0;
+
+        self.ctx.status_tx.send_if_modified(|cur| {
             if *cur == ret {
                 return false;
             }
@@ -334,12 +390,241 @@ impl EngineCtx {
         });
     }
 
-    fn get_client_config(&self, cfg: &GatewayConfig) -> quinn::ClientConfig {
-        let keepalive = if cfg.keepalive_seconds == 0 {
+    // check_suspended replaces all the connections if the device has been
+    // suspended for so long that the Gateways have already closed them.
+    fn check_suspended(&self) {
+        let suspended = lock(&self.suspend).check();
+        if suspended < SUSPEND_TIMEOUT {
+            return;
+        }
+
+        debug!("The device has been suspended for {suspended:?}. Reconnecting the gws");
+        self.epoch_tx.send_modify(|epoch| {
+            epoch.resets += 1;
+            epoch.retries += 1;
+        });
+    }
+
+    fn rebind(&self) -> Result<()> {
+        let sock = bind_udp(&self.ctx.host, &self.ctx.profile)?;
+        self.endpoint
+            .rebind(sock)
+            .map_err(|e| Error::platform(format!("Could not rebind the QUIC endpoint: {e}")))
+    }
+
+    // get_access_token coalesces the requests of the Gateways that connect at
+    // the same time.
+    async fn get_access_token(&self) -> Result<Arc<Zeroizing<String>>> {
+        let mut cur = self.access_token.lock().await;
+
+        if let Some(cur) = cur.as_ref()
+            && cur.created_at.elapsed() < ACCESS_TOKEN_TTL
+        {
+            return cur.ret.clone();
+        }
+
+        let ret = match self
+            .ctx
+            .host
+            .do_request(Request::GetAccessToken, ACCESS_TOKEN_TIMEOUT)
+            .await
+        {
+            Ok(Response::GetAccessToken { access_token }) => Ok(Arc::new(access_token)),
+            Ok(_) => Err(Error::internal("Invalid response type")),
+            Err(err) => Err(err),
+        };
+
+        *cur = Some(AccessToken {
+            ret: ret.clone(),
+            created_at: Instant::now(),
+        });
+
+        ret
+    }
+
+    // reset_access_token does nothing if a request is still pending.
+    fn reset_access_token(&self) {
+        if let Ok(mut cur) = self.access_token.try_lock() {
+            *cur = None;
+        }
+    }
+}
+
+struct GatewayRunner {
+    ctx: Arc<EngineCtx>,
+    gw: Arc<GatewayConn>,
+    cfg: GatewayConfig,
+    gateways: usize,
+}
+
+impl GatewayRunner {
+    async fn run(&self) {
+        let mut network_rx = self.ctx.ctx.network_rx.clone();
+        let mut epoch_rx = self.ctx.epoch_tx.subscribe();
+        let mut attempt = 0;
+
+        loop {
+            if network_rx.wait_for(|s| s.is_available).await.is_err() {
+                return;
+            }
+
+            let epoch = *epoch_rx.borrow_and_update();
+
+            // A connection cannot be migrated until it is established.
+            let res = tokio::select! {
+                res = self.connect() => res,
+                _ = wait_epoch(&mut epoch_rx, |cur| {
+                    cur.binds != epoch.binds || cur.resets != epoch.resets
+                }) => {
+                    debug!("The underlying network has changed. Reconnecting gw: {}", self.cfg.id);
+                    attempt = 0;
+                    continue;
+                }
+            };
+
+            let is_unauthenticated = match res {
+                Ok(conn) => {
+                    debug!("Successfully connected to gw: {}", self.cfg.id);
+
+                    let connected_at = Instant::now();
+                    self.gw.set_err(None);
+                    self.gw.set(Some(conn.clone()));
+                    self.ctx.update_status();
+
+                    let is_lost = self.run_conn(&conn, &mut epoch_rx, epoch).await;
+
+                    debug!(
+                        "Disconnected from gw: {}: {:?}",
+                        self.cfg.id,
+                        conn.close_reason()
+                    );
+
+                    self.gw.set(None);
+                    conn.close(0u32.into(), b"");
+                    self.ctx.update_status();
+
+                    if !is_lost || connected_at.elapsed() >= STABLE_PERIOD {
+                        attempt = 0;
+                    }
+                    if !is_lost {
+                        continue;
+                    }
+
+                    false
+                }
+                Err(err) => {
+                    debug!(
+                        "Could not connect to gw: {}: {err}. Trying again...",
+                        self.cfg.id
+                    );
+
+                    let ret = err.code() == Code::Unauthenticated;
+                    self.gw.set_err(Some(err));
+                    self.ctx.update_status();
+                    ret
+                }
+            };
+
+            attempt += 1;
+            let backoff = if is_unauthenticated {
+                get_backoff(
+                    attempt,
+                    UNAUTHENTICATED_BACKOFF_MIN,
+                    UNAUTHENTICATED_BACKOFF_MAX,
+                )
+            } else {
+                get_reconnect_backoff(attempt)
+            };
+
+            tokio::select! {
+                _ = wait_reconnect(&mut network_rx, backoff) => {}
+                _ = wait_epoch(&mut epoch_rx, |cur| *cur != epoch) => {}
+            }
+        }
+    }
+
+    // run_conn returns whether the connection is lost. Otherwise, it must be
+    // replaced immediately.
+    async fn run_conn(
+        &self,
+        conn: &quinn::Connection,
+        epoch_rx: &mut watch::Receiver<Epoch>,
+        mut epoch: Epoch,
+    ) -> bool {
+        let receive = self.run_receive_loop(conn);
+        tokio::pin!(receive);
+
+        loop {
+            let cur = tokio::select! {
+                _ = &mut receive => return true,
+                cur = wait_epoch(epoch_rx, |cur| {
+                    cur.binds != epoch.binds || cur.resets != epoch.resets
+                }) => cur,
+            };
+
+            if cur.resets != epoch.resets {
+                return false;
+            }
+
+            epoch = cur;
+
+            if !Resolver::new(&self.ctx.ctx.host).is_routable(&conn.remote_address()) {
+                debug!(
+                    "The gw: {} is no longer routable. Reconnecting",
+                    self.cfg.id
+                );
+                return false;
+            }
+
+            debug!("Migrating the connection of the gw: {}", self.cfg.id);
+
+            let received = conn.stats().udp_rx.datagrams;
+            tokio::select! {
+                _ = &mut receive => return true,
+                _ = tokio::time::sleep(VERIFY_TIMEOUT) => {}
+            }
+
+            if conn.stats().udp_rx.datagrams == received {
+                debug!(
+                    "Could not migrate the connection of the gw: {}",
+                    self.cfg.id
+                );
+                return false;
+            }
+        }
+    }
+
+    async fn run_receive_loop(&self, conn: &quinn::Connection) {
+        loop {
+            let pkt = match conn.read_datagram().await {
+                Ok(pkt) => pkt,
+                Err(err) => {
+                    debug!("Could not receive msg: {err}");
+                    return;
+                }
+            };
+
+            // Every Gateway can only send the packets of its own CIDRs.
+            match IpPacket::parse(&pkt) {
+                Some(ip) if self.ctx.is_owner(&self.gw, &ip.src) => {
+                    if self.ctx.tun.write(&pkt[..ip.len]).await.is_err() {
+                        return;
+                    }
+                }
+                _ => self.ctx.tun.stats().add_dropped(1),
+            }
+        }
+    }
+
+    fn get_client_config(&self) -> quinn::ClientConfig {
+        let keepalive = if self.cfg.keepalive_seconds == 0 {
             DEFAULT_KEEPALIVE
         } else {
-            Duration::from_secs(cfg.keepalive_seconds as u64)
+            Duration::from_secs(self.cfg.keepalive_seconds as u64)
         };
+
+        let profile = &self.ctx.ctx.profile;
+        let datagram_buffer_size = profile.get_quic_datagram_buffer_size(self.gateways);
 
         let mut transport = quinn::TransportConfig::default();
         transport
@@ -348,81 +633,151 @@ impl EngineCtx {
             .max_idle_timeout(IDLE_TIMEOUT.try_into().ok())
             .keep_alive_interval(Some(keepalive.min(IDLE_TIMEOUT / 2)))
             .initial_mtu(INITIAL_MTU)
-            .receive_window(self.profile.quic_receive_window.into())
-            .stream_receive_window(self.profile.quic_stream_receive_window.into())
-            .send_window(self.profile.quic_send_window)
-            .datagram_receive_buffer_size(Some(self.profile.quic_datagram_receive_buffer_size))
-            .datagram_send_buffer_size(self.profile.quic_datagram_send_buffer_size);
+            .receive_window(profile.quic_receive_window.into())
+            .stream_receive_window(profile.quic_stream_receive_window.into())
+            .send_window(profile.quic_send_window)
+            .datagram_receive_buffer_size(Some(datagram_buffer_size))
+            .datagram_send_buffer_size(datagram_buffer_size);
 
-        let mut ret = quinn::ClientConfig::new(self.tls.clone());
+        let mut ret = quinn::ClientConfig::new(self.ctx.ctx.tls.clone());
         ret.transport_config(Arc::new(transport));
 
         ret
     }
 
-    async fn get_access_token(&self) -> Result<zeroize::Zeroizing<String>> {
-        match self
-            .host
-            .do_request(Request::GetAccessToken, ACCESS_TOKEN_TIMEOUT)
-            .await?
-        {
-            Response::GetAccessToken { access_token } => Ok(access_token),
-            _ => Err(Error::internal("Invalid response type")),
-        }
-    }
+    async fn connect(&self) -> Result<quinn::Connection> {
+        let addrs = self.resolve().await?;
 
-    async fn connect(&self, cfg: &GatewayConfig) -> Result<quinn::Connection> {
-        let addrs = resolve(cfg).await?;
+        let mut last_err = Error::transport(format!(
+            "Could not find any address of the gw: {}",
+            self.cfg.id
+        ));
 
-        let access_token = self.get_access_token().await?;
+        for (i, addr) in addrs.iter().enumerate() {
+            let access_token = self.ctx.get_access_token().await?;
 
-        let mut last_err =
-            Error::transport(format!("Could not find any address of the gw: {}", cfg.id));
-
-        for addr in addrs {
-            let server_name = if cfg.hostname.is_empty() {
-                addr.ip().to_string()
+            let timeout = if i + 1 < addrs.len() {
+                CONNECT_TIMEOUT_NEXT
             } else {
-                cfg.hostname.clone()
+                CONNECT_TIMEOUT
             };
 
-            debug!("Connecting to gw: {} addr: {addr}", cfg.id);
+            debug!("Connecting to gw: {} addr: {addr}", self.cfg.id);
 
-            let res = tokio::time::timeout(CONNECT_TIMEOUT, async {
-                let conn = self
-                    .endpoint
-                    .connect_with(self.get_client_config(cfg), addr, &server_name)
-                    .map_err(|e| {
-                        Error::transport(format!("Could not dial QUIC gw: {}: {e}", cfg.id))
-                    })?
-                    .await
-                    .map_err(|e| {
-                        Error::transport(format!("Could not dial QUIC gw: {}: {e}", cfg.id))
-                    })?;
-
-                if let Err(err) = do_init(&conn, &access_token).await {
-                    debug!("Closing the QUIC conn of the uninitialized gw: {}", cfg.id);
-                    conn.close(0u32.into(), b"");
-                    return Err(err);
-                }
-
-                Ok(conn)
-            })
-            .await;
-
-            match res {
+            match tokio::time::timeout(timeout, self.do_connect(*addr, &access_token)).await {
                 Ok(Ok(conn)) => return Ok(conn),
                 Ok(Err(err)) => last_err = err,
                 Err(_) => {
                     last_err = Error::new(
                         Code::Timeout,
-                        format!("Timed out connecting to the QUIC gw: {}", cfg.id),
+                        format!("Timed out connecting to the QUIC gw: {}", self.cfg.id),
                     )
                 }
             }
         }
 
         Err(last_err)
+    }
+
+    async fn do_connect(&self, addr: SocketAddr, access_token: &str) -> Result<quinn::Connection> {
+        let server_name = if self.cfg.hostname.is_empty() {
+            addr.ip().to_string()
+        } else {
+            self.cfg.hostname.clone()
+        };
+
+        let dial_err = |e: &dyn std::fmt::Display| {
+            Error::transport(format!("Could not dial QUIC gw: {}: {e}", self.cfg.id))
+        };
+
+        let conn = self
+            .ctx
+            .endpoint
+            .connect_with(self.get_client_config(), addr, &server_name)
+            .map_err(|e| dial_err(&e))?
+            .await
+            .map_err(|e| dial_err(&e))?;
+
+        let res = match conn.max_datagram_size() {
+            None => Err(Error::transport(format!(
+                "The gw does not support datagrams: {}",
+                self.cfg.id
+            ))),
+            Some(size) => {
+                if size < MAX_QUICV0_MTU as usize {
+                    debug!("The largest packet of the gw: {} is: {size}", self.cfg.id);
+                }
+                do_init(&conn, access_token).await
+            }
+        };
+
+        if let Err(err) = res {
+            debug!(
+                "Closing the QUIC conn of the uninitialized gw: {}",
+                self.cfg.id
+            );
+            conn.close(0u32.into(), b"");
+            self.ctx.reset_access_token();
+            return Err(err);
+        }
+
+        Ok(conn)
+    }
+
+    // resolve returns the addresses of the hostname followed by the ones that
+    // are advertised by the Cluster.
+    async fn resolve(&self) -> Result<Vec<SocketAddr>> {
+        let mut addrs = Vec::new();
+
+        if !self.cfg.hostname.is_empty() {
+            let timeout = if self.cfg.addresses.is_empty() {
+                RESOLVE_TIMEOUT
+            } else {
+                RESOLVE_TIMEOUT_ADDRS
+            };
+
+            let res = tokio::time::timeout(
+                timeout,
+                tokio::net::lookup_host((self.cfg.hostname.as_str(), self.cfg.port)),
+            )
+            .await;
+
+            match res {
+                Ok(Ok(ret)) => addrs.extend(ret),
+                Ok(Err(err)) => debug!(
+                    "Could not resolve the gw hostname: {}: {err}",
+                    self.cfg.hostname
+                ),
+                Err(_) => debug!("Timed out resolving the gw hostname: {}", self.cfg.hostname),
+            }
+        }
+
+        addrs.extend(
+            self.cfg
+                .addresses
+                .iter()
+                .map(|addr| SocketAddr::new(*addr, self.cfg.port)),
+        );
+
+        if addrs.is_empty() {
+            return Err(Error::transport(format!(
+                "Could not resolve the address of the gw: {}",
+                self.cfg.id
+            )));
+        }
+
+        Ok(Resolver::new(&self.ctx.ctx.host)
+            .get_endpoints(&addrs)
+            .await
+            .addrs)
+    }
+}
+
+async fn wait_epoch(rx: &mut watch::Receiver<Epoch>, f: impl Fn(&Epoch) -> bool) -> Epoch {
+    let ret = rx.wait_for(f).await.ok().map(|ret| *ret);
+    match ret {
+        Some(ret) => ret,
+        None => std::future::pending().await,
     }
 }
 
@@ -461,186 +816,142 @@ async fn do_init(conn: &quinn::Connection, access_token: &str) -> Result<()> {
     Ok(())
 }
 
-async fn resolve(cfg: &GatewayConfig) -> Result<Vec<SocketAddr>> {
-    if !cfg.hostname.is_empty() {
-        let res = tokio::time::timeout(
-            RESOLVE_TIMEOUT,
-            tokio::net::lookup_host((cfg.hostname.as_str(), cfg.port)),
-        )
-        .await;
-
-        match res {
-            Ok(Ok(addrs)) => {
-                let ret: Vec<SocketAddr> = addrs.collect();
-                if !ret.is_empty() {
-                    return Ok(ret);
-                }
-            }
-            Ok(Err(err)) => debug!("Could not resolve the gw hostname: {}: {err}", cfg.hostname),
-            Err(_) => debug!("Timed out resolving the gw hostname: {}", cfg.hostname),
-        }
-    }
-
-    if cfg.addresses.is_empty() {
-        return Err(Error::transport(format!(
-            "Could not resolve the address of the gw: {}",
-            cfg.id
-        )));
-    }
-
-    Ok(cfg
-        .addresses
-        .iter()
-        .map(|addr| SocketAddr::new(*addr, cfg.port))
-        .collect())
-}
-
 fn get_gateway_config(cfg: &Config, gw: &Gateway) -> Option<GatewayConfig> {
     let quicv0 = gw.quicv0.as_ref()?;
 
     Some(GatewayConfig {
         id: gw.id.clone(),
         hostname: gw.hostname.clone(),
-        addresses: gw.addresses.clone(),
+        addresses: gw
+            .get_endpoints(quicv0.port)
+            .iter()
+            .map(|addr| addr.ip())
+            .collect(),
         port: quicv0.port,
         keepalive_seconds: quicv0.keepalive_seconds,
         cidrs: cfg.get_gateway_cidrs(gw),
     })
 }
 
-async fn run_gateway(
-    ctx: Arc<EngineCtx>,
-    gw: Arc<GatewayConn>,
-    cfg: GatewayConfig,
-    cancel: CancellationToken,
-) {
-    let mut network = NetworkWatcher::new(ctx.network_tx.subscribe());
+// run_network_loop rebinds the endpoint whenever the underlying network
+// changes or whenever the host asks for the connections to be verified.
+async fn run_network_loop(ctx: Arc<EngineCtx>, cancel: CancellationToken) {
+    let mut network_rx = ctx.ctx.network_rx.clone();
+    network_rx.mark_unchanged();
     let mut attempt = 0;
 
     loop {
-        tokio::select! {
-            _ = cancel.cancelled() => return,
-            _ = network.wait_available() => {}
-        }
-
-        let generation = network.get_generation();
-
-        let res = tokio::select! {
-            _ = cancel.cancelled() => return,
-            res = ctx.connect(&cfg) => res,
-        };
-
-        let conn = match res {
-            Ok(conn) => conn,
-            Err(err) => {
-                debug!(
-                    "Could not connect to gw: {}: {err}. Trying again...",
-                    cfg.id
-                );
-                gw.set_err(Some(err));
-                ctx.update_status();
-
-                attempt += 1;
-                tokio::select! {
-                    _ = cancel.cancelled() => return,
-                    _ = network.wait_reconnect(attempt) => {}
-                }
-                continue;
-            }
-        };
-
-        debug!("Successfully connected to gw: {}", cfg.id);
-
-        attempt = 0;
-        gw.set_err(None);
-        gw.set(Some(conn.clone()));
-        ctx.update_status();
-
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                conn.close(0u32.into(), b"");
-                gw.set(None);
-                return;
-            }
-            _ = run_receive_loop(&ctx, &conn) => {
-                debug!("Disconnected from gw: {}: {:?}", cfg.id, conn.close_reason());
-            }
-            _ = wait_network_changed(&mut network, generation) => {
-                debug!("The underlying network has changed. Reconnecting gw: {}", cfg.id);
-                conn.close(0u32.into(), b"");
-            }
-        }
-
-        gw.set(None);
-        ctx.update_status();
-
-        if network.get_generation() == generation {
-            attempt += 1;
+        if attempt == 0 {
             tokio::select! {
                 _ = cancel.cancelled() => return,
-                _ = network.wait_reconnect(attempt) => {}
+                res = network_rx.changed() => if res.is_err() {
+                    return;
+                },
+            }
+        } else {
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = wait_reconnect(&mut network_rx, get_reconnect_backoff(attempt)) => {}
             }
         }
-    }
-}
 
-async fn wait_network_changed(network: &mut NetworkWatcher, generation: u64) {
-    loop {
-        match network.changed().await {
-            None => return std::future::pending().await,
-            Some(st) if st.generation != generation || !st.is_available => return,
-            Some(_) => {}
-        }
-    }
-}
-
-async fn run_receive_loop(ctx: &EngineCtx, conn: &quinn::Connection) {
-    loop {
-        let pkt = match conn.read_datagram().await {
-            Ok(pkt) => pkt,
-            Err(err) => {
-                debug!("Could not receive msg: {err}");
-                return;
-            }
-        };
-
-        if pkt.len() <= MIN_PACKET_SIZE {
-            debug!("Invalid length of received msg");
+        if !network_rx.borrow_and_update().is_available {
             continue;
         }
 
-        if ctx.tun.write(&pkt).await.is_err() {
-            return;
+        debug!("Rebinding the QUIC endpoint");
+
+        ctx.check_suspended();
+
+        match ctx.rebind() {
+            Ok(()) => {
+                attempt = 0;
+                ctx.reset_access_token();
+                ctx.epoch_tx.send_modify(|epoch| {
+                    epoch.binds += 1;
+                    epoch.retries += 1;
+                });
+            }
+            Err(err) => {
+                warn!("Could not rebind the QUIC endpoint: {err}");
+                attempt += 1;
+            }
         }
     }
 }
 
 async fn run_tun_read_loop(ctx: Arc<EngineCtx>, mut tun: Tun, cancel: CancellationToken) {
-    let mut buf = BytesMut::with_capacity(READ_BUF_SIZE);
+    let mut buf = [0u8; PACKET_BUF_SIZE];
+    let mut arena = BytesMut::new();
 
     loop {
-        buf.reserve(PACKET_BUF_SIZE);
-        buf.resize(PACKET_BUF_SIZE, 0);
-
-        let n = tokio::select! {
+        let mut n = tokio::select! {
             _ = cancel.cancelled() => return,
-            res = tun.read(&mut buf[..]) => match res {
+            res = tun.read(&mut buf) => match res {
                 Ok(n) => n,
                 Err(_) => return,
             },
         };
 
-        buf.truncate(n);
-        let pkt = buf.split().freeze();
+        ctx.check_suspended();
 
-        let Some(conn) = get_destination(&pkt).and_then(|dst| ctx.get_conn(&dst)) else {
-            ctx.tun.stats().add_dropped();
-            continue;
+        for i in 1..=MAX_READS {
+            let is_sent = IpPacket::parse(&buf[..n])
+                .and_then(|ip| ctx.get_gateway(&ip.dst))
+                .is_some_and(|gw| {
+                    if arena.capacity() < n {
+                        arena.reserve(ctx.ctx.profile.quic_read_buffer_size);
+                    }
+                    arena.extend_from_slice(&buf[..n]);
+                    gw.send(arena.split().freeze())
+                });
+            if !is_sent {
+                tun.stats().add_dropped(1);
+            }
+
+            if i == MAX_READS {
+                break;
+            }
+
+            match tun.try_read(&mut buf) {
+                Some(ret) => n = ret,
+                None => break,
+            }
+        }
+
+        tokio::task::consume_budget().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_requires_reconnect() {
+        let cfg = GatewayConfig {
+            id: "gw-1".to_string(),
+            hostname: "gw-1.example.com".to_string(),
+            addresses: vec!["1.2.3.4".parse().unwrap(), "2001:db8::1".parse().unwrap()],
+            port: 8443,
+            keepalive_seconds: 0,
+            cidrs: vec!["10.1.0.0/16".parse().unwrap()],
         };
 
-        if let Err(err) = conn.send_datagram(pkt) {
-            ctx.tun.stats().add_dropped();
-            debug!("Could not send datagram msg: {err}");
-        }
+        let mut other = cfg.clone();
+        other.addresses.reverse();
+        other.cidrs.clear();
+        assert!(!cfg.requires_reconnect(&other));
+
+        other.addresses.pop();
+        assert!(cfg.requires_reconnect(&other));
+
+        let mut other = cfg.clone();
+        other.port = 443;
+        assert!(cfg.requires_reconnect(&other));
+
+        let mut other = cfg.clone();
+        other.hostname = String::new();
+        assert!(cfg.requires_reconnect(&other));
     }
 }

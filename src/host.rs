@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CString, c_char, c_void};
+use std::net::IpAddr;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -29,6 +31,11 @@ use crate::config::NetworkConfig;
 use crate::errors::{Code, Error, Result};
 
 const LOG_QUEUE_SIZE: usize = 256;
+const STATE_QUEUE_SIZE: usize = 64;
+
+thread_local! {
+    static IS_PROTECTING_SOCKET: Cell<bool> = const { Cell::new(false) };
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -76,6 +83,15 @@ impl Request {
             Request::GetAccessToken => OCTELIUM_REQUEST_GET_ACCESS_TOKEN,
         }
     }
+
+    fn get_addresses(&self) -> Vec<IpAddr> {
+        match self {
+            Request::ApplyNetworkConfig { config, .. } => {
+                config.addresses.iter().map(|addr| addr.ip()).collect()
+            }
+            Request::GetAccessToken => Vec::new(),
+        }
+    }
 }
 
 pub enum Response {
@@ -115,11 +131,50 @@ struct Queue {
 struct QueueInner {
     msgs: VecDeque<Message>,
     logs: usize,
+    states: usize,
     is_closed: bool,
+}
+
+impl QueueInner {
+    fn push(&mut self, msg: Message) {
+        match msg {
+            Message::Log { .. } if self.logs >= LOG_QUEUE_SIZE => return,
+            Message::Log { .. } => self.logs += 1,
+            Message::State { .. } if self.states >= STATE_QUEUE_SIZE => {
+                // Only the current state matters to a host that lags behind.
+                if let Some(cur) = self
+                    .msgs
+                    .iter_mut()
+                    .rev()
+                    .find(|m| matches!(m, Message::State { .. }))
+                {
+                    *cur = msg;
+                }
+                return;
+            }
+            Message::State { .. } => self.states += 1,
+            Message::Request { .. } => {}
+        }
+
+        self.msgs.push_back(msg);
+    }
+
+    fn pop(&mut self) -> Option<Message> {
+        let ret = self.msgs.pop_front()?;
+
+        match ret {
+            Message::Log { .. } => self.logs -= 1,
+            Message::State { .. } => self.states -= 1,
+            Message::Request { .. } => {}
+        }
+
+        Some(ret)
+    }
 }
 
 struct PendingRequest {
     typ: u32,
+    addresses: Vec<IpAddr>,
     tx: oneshot::Sender<Result<Response>>,
 }
 
@@ -132,6 +187,8 @@ pub struct Host {
     requests: Mutex<HashMap<u64, PendingRequest>>,
     dispatcher: Mutex<Option<JoinHandle<()>>>,
     dispatcher_id: Mutex<Option<ThreadId>>,
+    // Protecting is held while protect_socket is being called.
+    protecting: RwLock<()>,
 }
 
 impl Host {
@@ -140,6 +197,7 @@ impl Host {
             mu: Mutex::new(QueueInner {
                 msgs: VecDeque::new(),
                 logs: 0,
+                states: 0,
                 is_closed: false,
             }),
             cond: Condvar::new(),
@@ -154,6 +212,7 @@ impl Host {
             requests: Mutex::new(HashMap::new()),
             dispatcher: Mutex::new(None),
             dispatcher_id: Mutex::new(None),
+            protecting: RwLock::new(()),
         });
 
         let host = Arc::downgrade(&ret);
@@ -194,14 +253,7 @@ impl Host {
             return;
         }
 
-        if let Message::Log { .. } = msg {
-            if inner.logs >= LOG_QUEUE_SIZE {
-                return;
-            }
-            inner.logs += 1;
-        }
-
-        inner.msgs.push_back(msg);
+        inner.push(msg);
         self.queue.cond.notify_one();
     }
 
@@ -210,11 +262,16 @@ impl Host {
             return Ok(());
         };
 
+        let _guard = self.protecting.read().unwrap_or_else(|e| e.into_inner());
+
         if self.is_closed.load(Ordering::Acquire) {
             return Err(Error::invalid_state("The tunnel is closed"));
         }
 
+        IS_PROTECTING_SOCKET.set(true);
         let ret = unsafe { protect_socket(self.cb.ctx, fd) };
+        IS_PROTECTING_SOCKET.set(false);
+
         if ret != 0 {
             return Err(Error::platform(format!(
                 "The host could not protect the socket: {ret}"
@@ -236,6 +293,7 @@ impl Host {
             id,
             PendingRequest {
                 typ: request.get_type(),
+                addresses: request.get_addresses(),
                 tx,
             },
         );
@@ -273,10 +331,12 @@ impl Host {
         }
 
         let (ret, result) = match pending.typ {
-            OCTELIUM_REQUEST_APPLY_NETWORK_CONFIG => match get_tun_fd(resp.tun_fd) {
-                Ok(tun_fd) => (Ok(Response::ApplyNetworkConfig { tun_fd }), Ok(())),
-                Err(err) => (Err(Error::platform(err.message())), Err(err)),
-            },
+            OCTELIUM_REQUEST_APPLY_NETWORK_CONFIG => {
+                match get_tun_fd(resp.tun_fd, &pending.addresses) {
+                    Ok(tun_fd) => (Ok(Response::ApplyNetworkConfig { tun_fd }), Ok(())),
+                    Err(err) => (Err(Error::platform(err.message())), Err(err)),
+                }
+            }
             _ => {
                 if resp.access_token.is_empty() {
                     let err = Error::invalid_argument("The access token is not set");
@@ -310,6 +370,12 @@ impl Host {
         }
 
         lock(&self.requests).clear();
+
+        // The socket that is currently being protected must not outlive the
+        // host.
+        if !IS_PROTECTING_SOCKET.get() {
+            drop(self.protecting.write().unwrap_or_else(|e| e.into_inner()));
+        }
 
         let handle = lock(&self.dispatcher).take();
         let dispatcher_id = *lock(&self.dispatcher_id);
@@ -365,6 +431,8 @@ impl Host {
 
                 unsafe { (self.cb.on_event)(self.cb.ctx, &ev) };
             }
+            // The request has already been abandoned.
+            Message::Request { id, .. } if !lock(&self.requests).contains_key(&id) => {}
             Message::Request { id, request } => match request {
                 Request::ApplyNetworkConfig { generation, config } => {
                     let c = CNetworkConfig::new(generation, &config);
@@ -414,10 +482,7 @@ fn run_dispatcher(queue: Arc<Queue>, host: std::sync::Weak<Host>) {
                     return;
                 }
 
-                if let Some(msg) = inner.msgs.pop_front() {
-                    if let Message::Log { .. } = msg {
-                        inner.logs -= 1;
-                    }
+                if let Some(msg) = inner.pop() {
                     break msg;
                 }
 
@@ -438,13 +503,15 @@ fn run_dispatcher(queue: Arc<Queue>, host: std::sync::Weak<Host>) {
 }
 
 #[cfg(unix)]
-fn get_tun_fd(fd: i32) -> Result<Option<OwnedFd>> {
+fn get_tun_fd(fd: i32, addresses: &[IpAddr]) -> Result<Option<OwnedFd>> {
     use std::os::fd::BorrowedFd;
+
+    let _ = addresses;
 
     if fd < 0 {
         #[cfg(any(target_os = "ios", target_os = "macos"))]
         {
-            let fd = crate::tun::find_utun_fd()?;
+            let fd = crate::tun::find_utun_fd(addresses)?;
             let fd = unsafe { BorrowedFd::borrow_raw(fd) };
             return fd.try_clone_to_owned().map(Some).map_err(|e| {
                 Error::platform(format!("Could not duplicate the TUN file descriptor: {e}"))
@@ -464,7 +531,7 @@ fn get_tun_fd(fd: i32) -> Result<Option<OwnedFd>> {
 }
 
 #[cfg(not(unix))]
-fn get_tun_fd(_fd: i32) -> Result<Option<OwnedFd>> {
+fn get_tun_fd(_fd: i32, _addresses: &[IpAddr]) -> Result<Option<OwnedFd>> {
     Err(Error::unsupported(
         "File descriptors are not supported on this platform",
     ))
@@ -571,4 +638,106 @@ pub fn now_unix_ms() -> i64 {
 
 pub fn lock<T>(mu: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mu.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    unsafe extern "C" fn on_event(_ctx: *mut c_void, _event: *const octelium_event_t) {}
+
+    unsafe extern "C" fn on_request(
+        _ctx: *mut c_void,
+        _request_id: u64,
+        _request: *const octelium_request_t,
+    ) {
+    }
+
+    unsafe extern "C" fn protect_socket(ctx: *mut c_void, _fd: i32) -> i32 {
+        if let Some(calls) = unsafe { (ctx as *const AtomicU64).as_ref() } {
+            std::thread::sleep(Duration::from_millis(100));
+            calls.fetch_add(1, Ordering::SeqCst);
+        }
+        0
+    }
+
+    pub fn new_host() -> Arc<Host> {
+        new_host_with_ctx(std::ptr::null_mut())
+    }
+
+    fn new_host_with_ctx(ctx: *mut c_void) -> Arc<Host> {
+        Host::new(
+            Callbacks {
+                ctx,
+                on_event,
+                on_request,
+                protect_socket: Some(protect_socket),
+            },
+            LogLevel::Error,
+        )
+        .unwrap()
+    }
+
+    // test_close_protect_socket checks that no protect_socket call is still
+    // running once the host is closed.
+    #[test]
+    fn test_close_protect_socket() {
+        let calls = AtomicU64::new(0);
+        let host = new_host_with_ctx(&calls as *const AtomicU64 as *mut c_void);
+
+        std::thread::scope(|s| {
+            s.spawn(|| host.protect_socket(1).unwrap());
+            std::thread::sleep(Duration::from_millis(30));
+            host.close();
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        });
+
+        assert!(host.protect_socket(1).is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    fn get_queue() -> QueueInner {
+        QueueInner {
+            msgs: VecDeque::new(),
+            logs: 0,
+            states: 0,
+            is_closed: false,
+        }
+    }
+
+    #[test]
+    fn test_queue() {
+        let mut q = get_queue();
+
+        for i in 0..LOG_QUEUE_SIZE + 10 {
+            q.push(Message::Log {
+                level: LogLevel::Info,
+                message: i.to_string(),
+                created_at: 0,
+            });
+        }
+        assert_eq!(q.msgs.len(), LOG_QUEUE_SIZE);
+
+        for i in 0..STATE_QUEUE_SIZE + 10 {
+            q.push(Message::State {
+                state: State::Connected,
+                err: None,
+                created_at: i as i64,
+            });
+        }
+        q.push(Message::Request {
+            id: 1,
+            request: Request::GetAccessToken,
+        });
+        assert_eq!(q.msgs.len(), LOG_QUEUE_SIZE + STATE_QUEUE_SIZE + 1);
+
+        let mut last_created_at = 0;
+        while let Some(msg) = q.pop() {
+            if let Message::State { created_at, .. } = msg {
+                last_created_at = created_at;
+            }
+        }
+        assert_eq!(last_created_at, STATE_QUEUE_SIZE as i64 + 9);
+        assert_eq!((q.logs, q.states), (0, 0));
+    }
 }

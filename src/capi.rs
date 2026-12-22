@@ -26,11 +26,13 @@ use crate::errors::{Error, Result};
 use crate::handles::Handles;
 use crate::host::{Callbacks, LogLevel, RawResponse, to_cstring};
 use crate::platform::{DEFAULT_DEVICE_NAME, PlatformMode};
+use crate::quicv0::{MAX_ACCESS_TOKEN_LEN, TLSOpts};
 use crate::tunnel::{Opts, Tunnel};
 
 const MAX_STRING_LEN: usize = 4096;
-const MAX_ACCESS_TOKEN_LEN: usize = 16384;
+const MAX_ROOT_CERTS_LEN: usize = 1024 * 1024;
 const MAX_DEVICE_NAME_LEN: usize = 15;
+const KEY_LEN: usize = 32;
 
 static VERSION: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 
@@ -202,8 +204,34 @@ unsafe fn get_opts(opts: *const octelium_tunnel_opts_t) -> Result<(Callbacks, Op
             platform,
             device_name,
             log_level: get_log_level(opts.log_level)?,
+            tls: TLSOpts {
+                is_insecure: opts.insecure_tls != 0,
+                root_certs: unsafe { get_str(opts.root_certs, MAX_ROOT_CERTS_LEN, "root certs")? }
+                    .into_bytes(),
+            },
         },
     ))
+}
+
+unsafe fn get_key(
+    ptr: *const u8,
+    len: usize,
+    name: &str,
+) -> Result<Option<Zeroizing<[u8; KEY_LEN]>>> {
+    if len == 0 {
+        return Ok(None);
+    }
+
+    if len != KEY_LEN {
+        return Err(Error::invalid_argument(format!(
+            "The {name} must be {KEY_LEN} bytes"
+        )));
+    }
+
+    let mut ret = Zeroizing::new([0u8; KEY_LEN]);
+    ret.copy_from_slice(unsafe { get_slice(ptr, len, KEY_LEN, name)? });
+
+    Ok(Some(ret))
 }
 
 unsafe fn get_dual_stack(
@@ -262,6 +290,7 @@ unsafe fn get_gateway(arg: &octelium_gateway_t) -> Result<Gateway> {
                 public_key: parse_wireguard_key(&public_key)?,
                 port: parse_port(wg.port)?,
                 keepalive_seconds: parse_keepalive_seconds(wg.keepalive_seconds)?,
+                use_preshared_key: wg.use_preshared_key != 0,
             })
         }
     };
@@ -342,16 +371,14 @@ unsafe fn get_config(cfg: *const octelium_config_t) -> Result<Config> {
         }
     };
 
-    let private_key =
-        match unsafe { get_slice(state.x25519_key, state.x25519_key_len, 32, "X25519 key") } {
-            Ok([]) => None,
-            Ok(key) if key.len() == 32 => {
-                let mut ret = Zeroizing::new([0u8; 32]);
-                ret.copy_from_slice(key);
-                Some(ret)
-            }
-            _ => return Err(Error::invalid_argument("The X25519 key must be 32 bytes")),
-        };
+    let private_key = unsafe { get_key(state.x25519_key, state.x25519_key_len, "X25519 key")? };
+    let preshared_key_root = unsafe {
+        get_key(
+            state.wireguard_preshared_key_root,
+            state.wireguard_preshared_key_root_len,
+            "WireGuard preshared key root",
+        )?
+    };
 
     if tunnel_mode == TunnelMode::WireGuard && private_key.is_none() {
         return Err(Error::invalid_argument(
@@ -405,8 +432,9 @@ unsafe fn get_config(cfg: *const octelium_config_t) -> Result<Config> {
         l3_mode,
         mtu: parse_mtu(state.mtu, MAX_CONNECTION_MTU)?,
         pref_mtu: parse_mtu(prefs.mtu, MAX_MTU)?,
-        keepalive_seconds: parse_keepalive_seconds(prefs.keepalive_seconds)?,
+        keepalive: parse_keepalive(prefs.keepalive_seconds)?,
         private_key,
+        preshared_key_root,
         addresses,
         cidrs,
         gateways,
@@ -445,7 +473,7 @@ pub unsafe extern "C" fn octelium_tunnel_new(
 
         unsafe { *tunnel = 0 };
 
-        if abi_version >> 16 != OCTELIUM_ABI_VERSION_MAJOR {
+        if abi_version >> 16 != OCTELIUM_ABI_VERSION_MAJOR || abi_version > OCTELIUM_ABI_VERSION {
             return Err(Error::unsupported(format!(
                 "Incompatible ABI version: {}.{}. liboctelium implements {}.{}",
                 abi_version >> 16,

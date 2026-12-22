@@ -19,7 +19,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const OCTELIUM_ABI_VERSION_MAJOR: u32 = 1;
+pub const OCTELIUM_ABI_VERSION_MAJOR: u32 = 2;
 pub const OCTELIUM_ABI_VERSION_MINOR: u32 = 0;
 pub const OCTELIUM_ABI_VERSION: u32 =
     (OCTELIUM_ABI_VERSION_MAJOR << 16) | OCTELIUM_ABI_VERSION_MINOR;
@@ -81,6 +81,7 @@ pub struct octelium_gateway_wireguard_t {
     pub public_key: *const c_char,
     pub port: i32,
     pub keepalive_seconds: i32,
+    pub use_preshared_key: u8,
 }
 
 #[repr(C)]
@@ -110,6 +111,8 @@ pub struct octelium_connection_state_t {
     pub l3_mode: u32,
     pub x25519_key: *const u8,
     pub x25519_key_len: usize,
+    pub wireguard_preshared_key_root: *const u8,
+    pub wireguard_preshared_key_root_len: usize,
     pub addresses: *const octelium_dual_stack_network_t,
     pub addresses_len: usize,
     pub gateways: *const octelium_gateway_t,
@@ -231,4 +234,6 @@ pub struct octelium_tunnel_opts_t {
     pub platform: u32,
     pub log_level: u32,
     pub device_name: *const c_char,
+    pub root_certs: *const c_char,
+    pub insecure_tls: u8,
 }

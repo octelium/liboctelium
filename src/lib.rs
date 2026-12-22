@@ -21,6 +21,7 @@ compile_error!("liboctelium currently only supports Unix-like platforms");
 pub mod abi;
 pub mod capi;
 
+mod clock;
 mod config;
 mod errors;
 mod handles;
@@ -30,6 +31,8 @@ mod network;
 mod platform;
 mod profile;
 mod quicv0;
+mod resolve;
+mod routes;
 mod socket;
 mod stats;
 mod transport;

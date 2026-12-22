@@ -23,6 +23,7 @@ use ipnetwork::IpNetwork;
 
 const NLMSG_HDR_LEN: usize = 16;
 const RECV_BUF_SIZE: usize = 8192;
+const RECV_TIMEOUT_SECONDS: libc::time_t = 5;
 
 pub struct Netlink {
     fd: OwnedFd,
@@ -52,6 +53,23 @@ impl Netlink {
                 fd.as_raw_fd(),
                 &addr as *const libc::sockaddr_nl as *const libc::sockaddr,
                 std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+            )
+        };
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let timeout = libc::timeval {
+            tv_sec: RECV_TIMEOUT_SECONDS,
+            tv_usec: 0,
+        };
+        let ret = unsafe {
+            libc::setsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                &timeout as *const libc::timeval as *const libc::c_void,
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
             )
         };
         if ret < 0 {
