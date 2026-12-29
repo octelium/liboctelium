@@ -15,6 +15,8 @@
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 mod darwin;
 
+#[cfg(target_os = "macos")]
+pub use darwin::create_utun;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 pub use darwin::find_utun_fd;
 
@@ -87,11 +89,9 @@ impl TunFd {
         let fd = AsyncFd::with_interest(fd, Interest::READABLE | Interest::WRITABLE)
             .map_err(|e| Error::platform(format!("Could not register the TUN device: {e}")))?;
 
-        Ok(TunFd {
-            id,
-            fd,
-            has_pi: cfg!(any(target_os = "ios", target_os = "macos")),
-        })
+        let has_pi = has_packet_info(fd.get_ref().as_raw_fd());
+
+        Ok(TunFd { id, fd, has_pi })
     }
 
     fn try_read(&self, buf: &mut [u8]) -> io::Result<usize> {
@@ -334,6 +334,16 @@ impl IpPacket {
     }
 }
 
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+fn has_packet_info(fd: RawFd) -> bool {
+    darwin::is_utun(fd)
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "macos")))]
+fn has_packet_info(_fd: RawFd) -> bool {
+    false
+}
+
 fn get_ip_version(pkt: &[u8]) -> Option<u8> {
     match pkt.first()? >> 4 {
         IPV4_VERSION => Some(IPV4_VERSION),
@@ -482,7 +492,6 @@ mod tests {
         assert_eq!(IpPacket::parse(&[]), None);
     }
 
-    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
     #[tokio::test]
     async fn test_tun() {
         const TIMEOUT: Duration = Duration::from_secs(5);
@@ -505,6 +514,7 @@ mod tests {
                 .is_err()
         );
 
+        #[cfg(not(any(target_os = "ios", target_os = "macos")))]
         os_a.send(b"").unwrap();
         let mut reader = tun.clone();
         let handle = tokio::spawn(async move {
@@ -512,6 +522,7 @@ mod tests {
             let n = reader.read(&mut buf).await?;
             Ok::<_, io::Error>(buf[..n].to_vec())
         });
+        #[cfg(not(any(target_os = "ios", target_os = "macos")))]
         tokio::time::timeout(TIMEOUT, tun.wait_failed())
             .await
             .unwrap();
@@ -532,7 +543,6 @@ mod tests {
         assert!(tun.write(b"x").await.is_err());
     }
 
-    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
     #[tokio::test]
     async fn test_tun_write_backpressure() {
         let (a, os_a) = UnixDatagram::pair().unwrap();

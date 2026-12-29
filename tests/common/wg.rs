@@ -13,8 +13,7 @@
 // limitations under the License.
 
 use std::io;
-use std::sync::Arc;
-use std::time::Duration;
+use std::net::UdpSocket;
 
 use base64::Engine;
 use bytes::BytesMut;
@@ -26,7 +25,7 @@ use gotatun::x25519::{PublicKey, StaticSecret};
 use gotatun_noise::PresharedKey;
 use tokio::sync::mpsc;
 
-use super::free_port;
+use super::*;
 
 #[derive(Clone)]
 pub struct ChanTun {
@@ -136,4 +135,62 @@ pub async fn wait_gw_recv(gw: &mut Gateway, pkt: &[u8], timeout: Duration) -> bo
     })
     .await
     .unwrap_or(false)
+}
+
+pub fn get_native_config_spec(gw: &Gateway, client_secret: [u8; 32]) -> ConfigSpec {
+    let mut ret = get_config_spec(
+        OCTELIUM_TUNNEL_MODE_WIREGUARD,
+        vec![GatewaySpec {
+            id: "gw-1".to_string(),
+            hostname: String::new(),
+            addresses: vec!["127.0.0.1".to_string()],
+            cidrs: vec!["10.100.0.0/16".to_string()],
+            wireguard: Some((gw.public_key.clone(), gw.port as i32)),
+            use_preshared_key: false,
+            quicv0: None,
+        }],
+    );
+    ret.key = Some(client_secret);
+    ret.mtu = 1300;
+    ret
+}
+
+// check_native_exchange sends a real UDP packet that is routed by the kernel
+// via the tunnel interface and it receives its reply.
+pub fn check_native_exchange(rt: &tokio::runtime::Runtime, gw: &mut Gateway) {
+    let sock = UdpSocket::bind("10.200.0.2:0").unwrap();
+    sock.set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let port = sock.local_addr().unwrap().port();
+
+    let got = (0..20)
+        .find_map(|_| {
+            sock.send_to(b"hello", "10.100.1.1:5353").unwrap();
+            rt.block_on(async {
+                tokio::time::timeout(Duration::from_millis(500), async {
+                    while let Some(got) = gw.out_rx.recv().await {
+                        if is_ipv4_udp_packet(&got, [10, 200, 0, 2], [10, 100, 1, 1], b"hello") {
+                            return Some(got);
+                        }
+                    }
+                    None
+                })
+                .await
+                .ok()
+                .flatten()
+            })
+        })
+        .expect("Timed out waiting for the packet at the gw");
+    assert_eq!(&got[20..22], &port.to_be_bytes());
+
+    let reply =
+        get_ipv4_udp_packet_with_ports([10, 100, 1, 1], 5353, [10, 200, 0, 2], port, b"world");
+    let mut buf = [0u8; 64];
+    let n = (0..20)
+        .find_map(|_| {
+            gw.in_tx.send(reply.clone()).unwrap();
+            sock.recv(&mut buf).ok()
+        })
+        .expect("Timed out waiting for the reply");
+    assert_eq!(&buf[..n], b"world");
 }

@@ -67,8 +67,11 @@ fn get_rust_layout() -> Vec<(String, String, usize)> {
         fields!(octelium_request_t: type => typ, network_config => network_config),
         fields!(octelium_response_t: result => result, message => message, tun_fd => tun_fd,
             access_token => access_token),
+        fields!(octelium_network_info_t: device_name => device_name, mtu => mtu,
+            is_dns_configured => is_dns_configured),
         fields!(octelium_event_t: type => typ, state => state, error => error,
-            log_level => log_level, created_at => created_at, message => message),
+            log_level => log_level, created_at => created_at, message => message,
+            network_info => network_info),
         fields!(octelium_stats_t: state => state, gateways => gateways,
             connected_gateways => connected_gateways, tx_packets => tx_packets,
             tx_bytes => tx_bytes, rx_packets => rx_packets, rx_bytes => rx_bytes,
@@ -100,6 +103,7 @@ fn test_c_layout() {
     src += "printf(\"abi %u\\n\", (unsigned)OCTELIUM_ABI_VERSION);\n\
          printf(\"err %d\\n\", OCTELIUM_ERR_INTERNAL);\n\
          printf(\"state %d\\n\", OCTELIUM_STATE_FAILED);\n\
+         printf(\"event %d\\n\", OCTELIUM_EVENT_NETWORK);\n\
          return 0;\n}\n";
 
     let dir = std::env::temp_dir().join(format!("octelium-abi-{}", std::process::id()));
@@ -138,6 +142,7 @@ fn test_c_layout() {
     assert_eq!(c["abi"], OCTELIUM_ABI_VERSION as usize);
     assert_eq!(c["err"], OCTELIUM_ERR_INTERNAL as usize);
     assert_eq!(c["state"], OCTELIUM_STATE_FAILED as usize);
+    assert_eq!(c["event"], OCTELIUM_EVENT_NETWORK as usize);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

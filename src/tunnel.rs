@@ -28,7 +28,7 @@ use crate::errors::{Error, Result};
 use crate::host::{Callbacks, Host, LogLevel, State, lock};
 use crate::log::Logger;
 use crate::network::{NetworkState, get_backoff};
-use crate::platform::{Platform, PlatformMode};
+use crate::platform::{NetworkInfo, Platform, PlatformMode};
 use crate::profile::Profile;
 use crate::quicv0::{self, TLSOpts};
 use crate::stats::{Snapshot, Stats};
@@ -112,6 +112,7 @@ impl Tunnel {
             transport: None,
             domain: String::new(),
             net_cfg: None,
+            network_info: None,
             state: State::Idle,
             err: None,
             sent: None,
@@ -236,6 +237,7 @@ struct Controller {
     domain: String,
     // The network config that is currently applied to the interface.
     net_cfg: Option<NetworkConfig>,
+    network_info: Option<NetworkInfo>,
     state: State,
     err: Option<Error>,
     sent: Option<(State, Option<Error>)>,
@@ -414,6 +416,14 @@ impl Controller {
         }
 
         self.net_cfg = Some(net_cfg);
+
+        let info = self.platform.get_network_info();
+        if self.network_info != info {
+            self.network_info = info.clone();
+            if let Some(info) = info {
+                self.host.send_network(info);
+            }
+        }
 
         Ok(())
     }

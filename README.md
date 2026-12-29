@@ -9,7 +9,7 @@ control plane.
 ## Architecture
 
 ```text
-Host                        Kotlin (Android), Swift (iOS), Go (desktop)
+Host                        Kotlin (Android), Swift (iOS), Rust (desktop)
                             authentication, credentials, persisted state,
                             Cluster API Connect stream, API reconnects,
                             reduction of the ConnectResponse events
@@ -21,8 +21,8 @@ liboctelium                 liboctelium.so / liboctelium.a (Rust)
                             QUICv0 (Quinn), Gateway reconnects, statistics
         │ OCTELIUM_REQUEST_APPLY_NETWORK_CONFIG  (HOST platform mode)
         ▼
-OS network interface        VpnService / NEPacketTunnelProvider on mobile,
-                            or created by liboctelium itself (NATIVE mode, Linux)
+OS network interface        VpnService (Android), NEPacketTunnelProvider (iOS, macOS),
+                            or created by liboctelium itself (NATIVE mode, Linux, macOS)
 ```
 
 The rule that the whole library follows is:
@@ -43,10 +43,10 @@ The rule that the whole library follows is:
   never reconnects it.
 * The configuration of the OS network interface is applied as a whole. In the `HOST` platform
   mode, liboctelium asks the host to apply it via an asynchronous request that returns the TUN
-  file descriptor. On iOS, the host can omit the descriptor in which case liboctelium finds the
-  utun descriptor of the packet tunnel provider by itself. In the `NATIVE` platform mode
-  (currently Linux), liboctelium creates the TUN device and sets its addresses and routes via
-  netlink and its DNS via systemd-resolved.
+  file descriptor. On iOS and macOS, the host can omit the descriptor in which case liboctelium
+  finds the utun descriptor of the packet tunnel provider by itself. In the `NATIVE` platform
+  mode, liboctelium creates and configures the TUN device by itself and it reports its actual
+  name, MTU and DNS state via `OCTELIUM_EVENT_NETWORK`.
 * The WireGuard transport is a single task that owns the UDP socket, the TUN device and the state
   of every Gateway. It is built on top of the sans-IO WireGuard state machine of GotaTun. It has
   no periodic timers: it only wakes up for a packet or for the earliest deadline of a Gateway and
@@ -77,18 +77,36 @@ The rule that the whole library follows is:
 * The internal resource limits (threads, packet pools, socket and datagram buffers) are selected
   per target. iOS uses the most constrained profile.
 
+## Platforms
+
+| OS      | `HOST`                   | `NATIVE`                                                       |
+| ------- | ------------------------ | -------------------------------------------------------------- |
+| Android | `VpnService`             |                                                                |
+| iOS     | `NEPacketTunnelProvider` |                                                                |
+| macOS   | `NEPacketTunnelProvider` | utun, `ifconfig`, `route`, `SCDynamicStore`. It requires root  |
+| Linux   |                          | netlink, systemd-resolved. It requires `CAP_NET_ADMIN`         |
+
+On macOS, the `HOST` mode is meant for the applications that embed a packet tunnel provider, which
+is the only way to be published on the App Store, and it requires the Network Extension entitlement.
+The `NATIVE` mode requires neither an entitlement nor a signature but the process must run as root.
+The DNS keys that it sets belong to the session of the process, so that macOS removes them even if
+the process crashes.
+
 ## Building
 
 ```bash
 cargo build --release
 ```
 
-The build produces `liboctelium.so` (`cdylib`) and `liboctelium.a` (`staticlib`).
+The build produces `liboctelium.so` or `liboctelium.dylib` (`cdylib`) and `liboctelium.a`
+(`staticlib`).
 
 * Android: build for `aarch64-linux-android` and `x86_64-linux-android` with the NDK clang
   as the linker. The shared library must be linked with `-Wl,-z,max-page-size=16384`.
 * iOS: build the static library for `aarch64-apple-ios` and `aarch64-apple-ios-sim` and
   package it along with `include/octelium.h` as an XCFramework.
+* macOS: build for `aarch64-apple-darwin` and `x86_64-apple-darwin` and merge the libraries via
+  `lipo`. The install name of the shared library is `@rpath/liboctelium.dylib`.
 
 ## Testing
 
@@ -98,12 +116,12 @@ cargo test
 
 The tests include end-to-end WireGuard and QUICv0 tunnels against local Gateways and a check of
 the layout of every C struct of `include/octelium.h` against its Rust counterpart. The native
-Linux platform test creates a real TUN device and the interoperability test uses the WireGuard
-implementation of the Linux kernel. Each of them requires a dedicated network namespace:
+platform tests create a real TUN device. On Linux, they run within a dedicated network namespace and
+they also check the interoperability with the WireGuard implementation of the kernel. On macOS, they
+run as root and they temporarily set the routes and the DNS of the machine:
 
 ```bash
-unshare -rn cargo test --test native_linux -- --ignored
-unshare -rn cargo test --test wireguard_linux -- --ignored
+make test-native
 ```
 
 ## License

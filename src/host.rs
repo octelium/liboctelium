@@ -29,6 +29,7 @@ use zeroize::Zeroizing;
 use crate::abi::*;
 use crate::config::NetworkConfig;
 use crate::errors::{Code, Error, Result};
+use crate::platform::NetworkInfo;
 
 const LOG_QUEUE_SIZE: usize = 256;
 const STATE_QUEUE_SIZE: usize = 64;
@@ -117,6 +118,10 @@ enum Message {
         message: String,
         created_at: i64,
     },
+    Network {
+        info: NetworkInfo,
+        created_at: i64,
+    },
     Request {
         id: u64,
         request: Request,
@@ -153,6 +158,7 @@ impl QueueInner {
                 return;
             }
             Message::State { .. } => self.states += 1,
+            Message::Network { .. } => self.msgs.retain(|m| !matches!(m, Message::Network { .. })),
             Message::Request { .. } => {}
         }
 
@@ -165,7 +171,7 @@ impl QueueInner {
         match ret {
             Message::Log { .. } => self.logs -= 1,
             Message::State { .. } => self.states -= 1,
-            Message::Request { .. } => {}
+            Message::Network { .. } | Message::Request { .. } => {}
         }
 
         Some(ret)
@@ -243,6 +249,13 @@ impl Host {
         self.push(Message::Log {
             level,
             message,
+            created_at: now_unix_ms(),
+        });
+    }
+
+    pub fn send_network(&self, info: NetworkInfo) {
+        self.push(Message::Network {
+            info,
             created_at: now_unix_ms(),
         });
     }
@@ -410,6 +423,7 @@ impl Host {
                         .as_ref()
                         .map(|m| m.as_ptr())
                         .unwrap_or(std::ptr::null()),
+                    network_info: std::ptr::null(),
                 };
 
                 unsafe { (self.cb.on_event)(self.cb.ctx, &ev) };
@@ -427,6 +441,26 @@ impl Host {
                     log_level: level as u32,
                     created_at,
                     message: message.as_ptr(),
+                    network_info: std::ptr::null(),
+                };
+
+                unsafe { (self.cb.on_event)(self.cb.ctx, &ev) };
+            }
+            Message::Network { info, created_at } => {
+                let device_name = to_cstring(&info.device_name);
+                let info = octelium_network_info_t {
+                    device_name: device_name.as_ptr(),
+                    mtu: info.mtu,
+                    is_dns_configured: info.is_dns_configured as u8,
+                };
+                let ev = octelium_event_t {
+                    typ: OCTELIUM_EVENT_NETWORK,
+                    state: 0,
+                    error: OCTELIUM_OK,
+                    log_level: 0,
+                    created_at,
+                    message: std::ptr::null(),
+                    network_info: &info,
                 };
 
                 unsafe { (self.cb.on_event)(self.cb.ctx, &ev) };
@@ -729,14 +763,28 @@ pub mod tests {
             id: 1,
             request: Request::GetAccessToken,
         });
-        assert_eq!(q.msgs.len(), LOG_QUEUE_SIZE + STATE_QUEUE_SIZE + 1);
+        for mtu in 1280..1290 {
+            q.push(Message::Network {
+                info: NetworkInfo {
+                    device_name: "octelium".to_string(),
+                    mtu,
+                    is_dns_configured: false,
+                },
+                created_at: 0,
+            });
+        }
+        assert_eq!(q.msgs.len(), LOG_QUEUE_SIZE + STATE_QUEUE_SIZE + 2);
 
         let mut last_created_at = 0;
+        let mut mtu = 0;
         while let Some(msg) = q.pop() {
-            if let Message::State { created_at, .. } = msg {
-                last_created_at = created_at;
+            match msg {
+                Message::State { created_at, .. } => last_created_at = created_at,
+                Message::Network { info, .. } => mtu = info.mtu,
+                _ => {}
             }
         }
+        assert_eq!(mtu, 1289);
         assert_eq!(last_created_at, STATE_QUEUE_SIZE as i64 + 9);
         assert_eq!((q.logs, q.states), (0, 0));
     }

@@ -19,7 +19,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const OCTELIUM_ABI_VERSION_MAJOR: u32 = 2;
+pub const OCTELIUM_ABI_VERSION_MAJOR: u32 = 3;
 pub const OCTELIUM_ABI_VERSION_MINOR: u32 = 0;
 pub const OCTELIUM_ABI_VERSION: u32 =
     (OCTELIUM_ABI_VERSION_MAJOR << 16) | OCTELIUM_ABI_VERSION_MINOR;
@@ -64,6 +64,7 @@ pub const OCTELIUM_STATE_FAILED: u32 = 4;
 
 pub const OCTELIUM_EVENT_STATE: u32 = 1;
 pub const OCTELIUM_EVENT_LOG: u32 = 2;
+pub const OCTELIUM_EVENT_NETWORK: u32 = 3;
 
 pub const OCTELIUM_REQUEST_APPLY_NETWORK_CONFIG: u32 = 1;
 pub const OCTELIUM_REQUEST_GET_ACCESS_TOKEN: u32 = 2;
@@ -195,6 +196,14 @@ pub struct octelium_response_t {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct octelium_network_info_t {
+    pub device_name: *const c_char,
+    pub mtu: u32,
+    pub is_dns_configured: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct octelium_event_t {
     pub typ: u32,
     pub state: u32,
@@ -202,6 +211,7 @@ pub struct octelium_event_t {
     pub log_level: u32,
     pub created_at: i64,
     pub message: *const c_char,
+    pub network_info: *const octelium_network_info_t,
 }
 
 #[repr(C)]

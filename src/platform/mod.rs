@@ -12,8 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod command;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod native;
 #[cfg(target_os = "linux")]
 mod netlink;
 
@@ -29,7 +35,10 @@ use crate::host::{Host, Request, Response};
 
 const PLATFORM_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[cfg(not(target_os = "macos"))]
 pub const DEFAULT_DEVICE_NAME: &str = "octelium";
+#[cfg(target_os = "macos")]
+pub const DEFAULT_DEVICE_NAME: &str = "utun";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlatformMode {
@@ -37,12 +46,21 @@ pub enum PlatformMode {
     Native,
 }
 
+// NetworkInfo is the state of the OS network interface that is created by the
+// native platform.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkInfo {
+    pub device_name: String,
+    pub mtu: u32,
+    pub is_dns_configured: bool,
+}
+
 // Platform configures the OS network interface of the tunnel. apply returns
 // a new TUN file descriptor whenever the interface has been (re)created.
 pub enum Platform {
     Host(HostPlatform),
-    #[cfg(target_os = "linux")]
-    Linux(linux::LinuxPlatform),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Native(native::NativePlatform),
 }
 
 impl Platform {
@@ -53,13 +71,13 @@ impl Platform {
                 generation: 0,
             })),
             PlatformMode::Native => {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 {
                     let _ = host;
-                    Ok(Platform::Linux(linux::LinuxPlatform::new(device_name)))
+                    Ok(Platform::Native(native::NativePlatform::new(device_name)?))
                 }
 
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 {
                     let _ = (host, device_name);
                     Err(Error::unsupported(
@@ -73,8 +91,16 @@ impl Platform {
     pub async fn apply(&mut self, cfg: &NetworkConfig) -> Result<Option<OwnedFd>> {
         match self {
             Platform::Host(p) => p.apply(cfg).await,
-            #[cfg(target_os = "linux")]
-            Platform::Linux(p) => tokio::task::block_in_place(|| p.apply(cfg)),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Platform::Native(p) => tokio::task::block_in_place(|| p.apply(cfg)),
+        }
+    }
+
+    pub fn get_network_info(&self) -> Option<NetworkInfo> {
+        match self {
+            Platform::Host(_) => None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Platform::Native(p) => p.get_network_info(),
         }
     }
 
@@ -82,8 +108,8 @@ impl Platform {
     pub fn reset(&mut self) {
         match self {
             Platform::Host(_) => {}
-            #[cfg(target_os = "linux")]
-            Platform::Linux(p) => tokio::task::block_in_place(|| p.reset()),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Platform::Native(p) => tokio::task::block_in_place(|| p.reset()),
         }
     }
 }

@@ -26,12 +26,22 @@ use std::time::{Duration, Instant};
 use octelium::abi::*;
 use octelium::capi::*;
 
+const TUN_BUF_SIZE: usize = 128 * 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Event {
     pub typ: u32,
     pub state: u32,
     pub error: i32,
     pub message: String,
+    pub network_info: Option<NetworkInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkInfo {
+    pub device_name: String,
+    pub mtu: u32,
+    pub is_dns_configured: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -129,6 +139,16 @@ impl TestHost {
             .filter(|e| e.typ == OCTELIUM_EVENT_LOG)
             .map(|e| e.message.clone())
             .collect()
+    }
+
+    pub fn get_network_info(&self) -> Option<NetworkInfo> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|e| e.typ == OCTELIUM_EVENT_NETWORK)
+            .and_then(|e| e.network_info.clone())
     }
 
     pub fn wait_state(&self, state: u32, timeout: Duration) -> Event {
@@ -232,6 +252,11 @@ unsafe extern "C" fn on_event(ctx: *mut c_void, event: *const octelium_event_t) 
         state: event.state,
         error: event.error,
         message: unsafe { get_string(event.message) },
+        network_info: unsafe { event.network_info.as_ref() }.map(|info| NetworkInfo {
+            device_name: unsafe { get_string(info.device_name) },
+            mtu: info.mtu,
+            is_dns_configured: info.is_dns_configured != 0,
+        }),
     };
 
     if std::env::var("OCTELIUM_TEST_LOGS").is_ok() {
@@ -320,6 +345,11 @@ pub struct TunPair {
 impl TunPair {
     pub fn new() -> TunPair {
         let (tunnel_side, os_side) = UnixDatagram::pair().unwrap();
+        for sock in [&tunnel_side, &os_side] {
+            let sock = socket2::SockRef::from(sock);
+            sock.set_send_buffer_size(TUN_BUF_SIZE).unwrap();
+            sock.set_recv_buffer_size(TUN_BUF_SIZE).unwrap();
+        }
         os_side
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();

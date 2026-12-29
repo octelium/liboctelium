@@ -20,7 +20,6 @@
 
 mod common;
 
-use std::net::UdpSocket;
 use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -73,25 +72,16 @@ fn test_native_linux() {
     host.tunnel.store(tunnel, Ordering::SeqCst);
     let guard = TunnelGuard(tunnel);
 
-    let mut spec = get_config_spec(
-        OCTELIUM_TUNNEL_MODE_WIREGUARD,
-        vec![GatewaySpec {
-            id: "gw-1".to_string(),
-            hostname: String::new(),
-            addresses: vec!["127.0.0.1".to_string()],
-            cidrs: vec!["10.100.0.0/16".to_string()],
-            wireguard: Some((gw.public_key.clone(), gw.port as i32)),
-            use_preshared_key: false,
-            quicv0: None,
-        }],
-    );
-    spec.key = Some(client_secret);
-    spec.mtu = 1300;
+    let mut spec = get_native_config_spec(&gw, client_secret);
 
     assert_eq!(spec.apply(tunnel), OCTELIUM_OK, "{}", get_last_error());
     host.wait_state(OCTELIUM_STATE_CONNECTED, TIMEOUT);
 
     assert!(host.network_configs.lock().unwrap().is_empty());
+
+    let info = host.get_network_info().unwrap();
+    assert_eq!(info.device_name, DEVICE_NAME);
+    assert_eq!(info.mtu, 1300);
 
     let link = run(&["ip", "-o", "link", "show", "dev", DEVICE_NAME]);
     assert!(link.contains("mtu 1300"), "{link}");
@@ -107,40 +97,7 @@ fn test_native_linux() {
     let routes = run(&["ip", "-6", "route", "show", "dev", DEVICE_NAME]);
     assert!(routes.contains("fdee:100::/64"), "{routes}");
 
-    // A real UDP packet routed by the kernel via the tunnel interface.
-    let sock = UdpSocket::bind("10.200.0.2:0").unwrap();
-    sock.set_read_timeout(Some(Duration::from_millis(500)))
-        .unwrap();
-    let port = sock.local_addr().unwrap().port();
-
-    let mut got = None;
-    for _ in 0..20 {
-        sock.send_to(b"hello", "10.100.1.1:5353").unwrap();
-        got = rt.block_on(async {
-            tokio::time::timeout(Duration::from_millis(500), gw.out_rx.recv())
-                .await
-                .ok()
-                .flatten()
-        });
-        if got.is_some() {
-            break;
-        }
-    }
-
-    let got = got.expect("Timed out waiting for the packet at the gw");
-    assert_eq!(&got[16..20], &[10, 100, 1, 1]);
-    assert_eq!(&got[got.len() - 5..], b"hello");
-
-    let reply =
-        get_ipv4_udp_packet_with_ports([10, 100, 1, 1], 5353, [10, 200, 0, 2], port, b"world");
-    let mut buf = [0u8; 64];
-    let n = (0..20)
-        .find_map(|_| {
-            gw.in_tx.send(reply.clone()).unwrap();
-            sock.recv(&mut buf).ok()
-        })
-        .expect("Timed out waiting for the reply");
-    assert_eq!(&buf[..n], b"world");
+    check_native_exchange(&rt, &mut gw);
 
     // Updating the routes replaces the stale ones.
     spec.cidr = ("10.101.0.0/16".to_string(), String::new());

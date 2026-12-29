@@ -335,6 +335,7 @@ fn test_quicv0() {
         .unwrap()
         .close(0u32.into(), b"");
     host.wait_state(OCTELIUM_STATE_RECONNECTING, TIMEOUT);
+    assert_eq!(set_network_state(tunnel, true, "network-3"), OCTELIUM_OK);
 
     let deadline = std::time::Instant::now() + TIMEOUT;
     while !gw1.tokens.lock().unwrap().iter().any(|t| t == "invalid") {

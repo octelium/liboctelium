@@ -1,0 +1,67 @@
+name: CI
+
+permissions: {}
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update
+          rustup default stable
+      - run: make lint
+      - run: cargo test --locked
+      - name: Allow the unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Load the WireGuard kernel module
+        run: sudo modprobe wireguard
+      - run: make test-native
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-26]
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: make lint
+      - run: cargo test --locked
+      - run: make test-native
+      - name: Build the universal library
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          set -euo pipefail
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --locked --release --lib --target "$target"
+          done
+          lipo -create target/{aarch64,x86_64}-apple-darwin/release/liboctelium.dylib -output liboctelium.dylib
+          lipo liboctelium.dylib -verify_arch arm64 x86_64
+          otool -D liboctelium.dylib | grep -qx '@rpath/liboctelium.dylib'
+          nm -gU liboctelium.dylib | grep -q ' _octelium_tunnel_new$'
