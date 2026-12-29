@@ -22,9 +22,10 @@ use system_configuration::core_foundation::base::{CFType, TCFType};
 use system_configuration::core_foundation::dictionary::CFDictionary;
 use system_configuration::core_foundation::string::CFString;
 use system_configuration::dynamic_store::{SCDynamicStore, SCDynamicStoreBuilder};
+use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
-use super::command::run_command;
+use super::command::{Output, run_command};
 use super::native::Interface;
 use crate::config::DNSConfig;
 use crate::errors::{Error, Result};
@@ -44,6 +45,7 @@ const IFCONFIG_ERR_NOT_FOUND: &str = "Can't assign requested address";
 
 pub struct OSInterface {
     name: String,
+    cancel: CancellationToken,
     store: Option<Store>,
 }
 
@@ -60,41 +62,46 @@ impl OSInterface {
         get_unit(name).map(|_| ())
     }
 
-    pub fn create(name: &str) -> Result<(OwnedFd, OSInterface)> {
+    pub fn create(name: &str, cancel: CancellationToken) -> Result<(OwnedFd, OSInterface)> {
         let (fd, name) = create_utun(get_unit(name)?)?;
 
-        Ok((fd, OSInterface { name, store: None }))
+        Ok((
+            fd,
+            OSInterface {
+                name,
+                cancel,
+                store: None,
+            },
+        ))
     }
 
     fn run_ifconfig(&self, args: &[&str]) -> Result<()> {
         run_command(
             Command::new(IFCONFIG_PATH).arg(&self.name).args(args),
             COMMAND_TIMEOUT,
+            &self.cancel,
         )?;
 
         Ok(())
     }
 
-    // run_route reports the errors of the routing socket since route exits
-    // successfully regardless of them.
-    fn run_route(&self, cmd: &str, route: &IpNetwork, ignored: &str) -> Result<()> {
-        let stderr = run_command(
-            Command::new(ROUTE_PATH).args([
-                "-n",
-                cmd,
-                get_family(route),
-                &route.to_string(),
-                "-interface",
-                &self.name,
-            ]),
+    // run_route returns the error of the routing socket in the standard error
+    // since route exits successfully regardless of it.
+    fn run_route(&self, cmd: &str, route: &IpNetwork, args: &[&str]) -> Result<Output> {
+        run_command(
+            Command::new(ROUTE_PATH)
+                .args(["-n", cmd, get_family(route), &route.to_string()])
+                .args(args),
             COMMAND_TIMEOUT,
-        )?;
+            &self.cancel,
+        )
+    }
 
-        if stderr.is_empty() || stderr.contains(ignored) {
-            return Ok(());
-        }
-
-        Err(Error::platform(stderr))
+    // get_route_device returns the name of the interface that currently has the
+    // route.
+    fn get_route_device(&self, route: &IpNetwork) -> Option<String> {
+        let ret = self.run_route("get", route, &[]).ok()?;
+        parse_route_device(&ret.stdout)
     }
 
     fn get_dns_key(&self) -> String {
@@ -139,13 +146,46 @@ impl Interface for OSInterface {
     }
 
     fn add_route(&mut self, route: &IpNetwork) -> Result<()> {
-        self.run_route("add", route, ROUTE_ERR_EXISTS)
-            .map_err(|e| Error::platform(format!("Could not set route: {route}: {e}")))
+        let get_err = |e: &dyn std::fmt::Display| {
+            Error::platform(format!("Could not set route: {route}: {e}"))
+        };
+
+        let stderr = self
+            .run_route("add", route, &["-interface", &self.name])
+            .map_err(|e| get_err(&e))?
+            .stderr;
+
+        if stderr.is_empty() {
+            return Ok(());
+        }
+
+        if !stderr.contains(ROUTE_ERR_EXISTS) {
+            return Err(get_err(&stderr));
+        }
+
+        match self.get_route_device(route) {
+            Some(name) if name != self.name => Err(get_err(&format!(
+                "It already belongs to the device: {name}"
+            ))),
+            _ => Ok(()),
+        }
     }
 
     fn delete_route(&mut self, route: &IpNetwork) -> Result<()> {
-        self.run_route("delete", route, ROUTE_ERR_NOT_FOUND)
-            .map_err(|e| Error::platform(format!("Could not delete the route: {route}: {e}")))
+        let get_err = |e: &dyn std::fmt::Display| {
+            Error::platform(format!("Could not delete the route: {route}: {e}"))
+        };
+
+        let stderr = self
+            .run_route("delete", route, &["-interface", &self.name])
+            .map_err(|e| get_err(&e))?
+            .stderr;
+
+        if stderr.is_empty() || stderr.contains(ROUTE_ERR_NOT_FOUND) {
+            return Ok(());
+        }
+
+        Err(get_err(&stderr))
     }
 
     fn set_dns(&mut self, dns: &DNSConfig) -> Result<()> {
@@ -182,6 +222,12 @@ impl Interface for OSInterface {
             debug!("Could not remove the key: {key}");
         }
     }
+}
+
+fn parse_route_device(arg: &str) -> Option<String> {
+    arg.lines()
+        .find_map(|line| line.trim().strip_prefix("interface:"))
+        .map(|name| name.trim().to_string())
 }
 
 fn get_family(arg: &IpNetwork) -> &'static str {
@@ -266,6 +312,14 @@ mod tests {
         for name in ["", "octelium", "utun-1", "utun01", "utunx", "utun99999"] {
             assert!(get_unit(name).is_err(), "{name}");
         }
+    }
+
+    #[test]
+    fn test_parse_route_device() {
+        let out = "   route to: 10.1.0.0\ndestination: 10.1.0.0\n       mask: 255.255.0.0\n  \
+                   interface: utun5\n      flags: <UP,DONE,STATIC>\n";
+        assert_eq!(parse_route_device(out).as_deref(), Some("utun5"));
+        assert_eq!(parse_route_device("destination: 10.1.0.0"), None);
     }
 
     #[test]

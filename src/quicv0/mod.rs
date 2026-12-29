@@ -13,10 +13,12 @@
 // limitations under the License.
 
 mod msg;
+mod socket;
 mod tls;
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -30,15 +32,16 @@ use tracing::{debug, warn};
 use zeroize::Zeroizing;
 
 use crate::clock::SuspendDetector;
-use crate::config::{Config, Gateway, MAX_QUICV0_MTU};
+use crate::config::{Config, Gateway};
 use crate::errors::{Code, Error, Result};
 use crate::host::{Request, Response, lock};
 use crate::network::{get_backoff, get_reconnect_backoff, wait_reconnect};
 use crate::resolve::Resolver;
 use crate::routes::RouteTable;
-use crate::socket::bind_udp;
-use crate::transport::{TransportCtx, TransportStatus};
-use crate::tun::{IpPacket, PACKET_BUF_SIZE, Tun};
+use crate::transport::{TransportCtx, TransportStatus, get_no_gateway_err};
+use crate::tun::{IpPacket, MAX_WRITE_PACKETS, PACKET_BUF_SIZE, Tun};
+
+use socket::QuicSocket;
 
 pub use msg::MAX_ACCESS_TOKEN_LEN;
 pub use tls::{TLSOpts, get_client_config};
@@ -46,9 +49,9 @@ pub use tls::{TLSOpts, get_client_config};
 const DEFAULT_KEEPALIVE: Duration = Duration::from_secs(30);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-// INITIAL_MTU is enough for a datagram that carries a packet of the largest
-// supported MTU.
-const INITIAL_MTU: u16 = 1350;
+// UDP_MTU is enough for a datagram that carries a packet of the largest
+// supported MTU. It is fragmented by the networks whose MTU is lower.
+const UDP_MTU: u16 = 1350;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 // The timeout of an address whenever there are other ones to be tried.
@@ -83,6 +86,7 @@ struct GatewayConfig {
     addresses: Vec<IpAddr>,
     port: u16,
     keepalive_seconds: u16,
+    mtu: usize,
     cidrs: Vec<IpNetwork>,
 }
 
@@ -94,13 +98,19 @@ impl GatewayConfig {
         self.hostname != other.hostname
             || self.port != other.port
             || self.keepalive_seconds != other.keepalive_seconds
+            || self.mtu != other.mtu
             || get_addrs(self) != get_addrs(other)
     }
 }
 
 struct GatewayConn {
-    conn: RwLock<Option<quinn::Connection>>,
+    conn: RwLock<Option<ActiveConn>>,
     err: Mutex<Option<Error>>,
+}
+
+struct ActiveConn {
+    conn: quinn::Connection,
+    datagram_buffer_size: usize,
 }
 
 impl GatewayConn {
@@ -111,7 +121,7 @@ impl GatewayConn {
             .is_some()
     }
 
-    fn set(&self, conn: Option<quinn::Connection>) {
+    fn set(&self, conn: Option<ActiveConn>) {
         *self.conn.write().unwrap_or_else(|e| e.into_inner()) = conn;
     }
 
@@ -119,9 +129,23 @@ impl GatewayConn {
         *lock(&self.err) = err;
     }
 
-    fn send(&self, pkt: Bytes) -> bool {
+    // send drops the packet if the datagram buffer exceeds its limit, which
+    // decreases as more Gateways are added.
+    fn send(&self, pkt: Bytes, max_buffer_size: usize) -> bool {
         match &*self.conn.read().unwrap_or_else(|e| e.into_inner()) {
-            Some(conn) => conn.send_datagram(pkt).is_ok(),
+            Some(cur) => {
+                let used = || {
+                    cur.datagram_buffer_size
+                        .saturating_sub(cur.conn.datagram_send_buffer_space())
+                };
+                if cur.datagram_buffer_size > max_buffer_size
+                    && used() + pkt.len() > max_buffer_size
+                {
+                    return false;
+                }
+
+                cur.conn.send_datagram(pkt).is_ok()
+            }
             None => false,
         }
     }
@@ -146,6 +170,7 @@ struct Epoch {
 
 struct AccessToken {
     ret: Result<Arc<Zeroizing<String>>>,
+    generation: u64,
     created_at: Instant,
 }
 
@@ -155,7 +180,11 @@ struct EngineCtx {
     endpoint: quinn::Endpoint,
     routes: RwLock<RouteTable<Arc<GatewayConn>>>,
     gws: Mutex<Vec<Arc<GatewayConn>>>,
+    gateways: AtomicUsize,
+    revision: AtomicU64,
     access_token: tokio::sync::Mutex<Option<AccessToken>>,
+    // The access tokens of the previous generations must not be used.
+    access_token_generation: AtomicU64,
     epoch_tx: watch::Sender<Epoch>,
     suspend: Mutex<SuspendDetector>,
 }
@@ -172,12 +201,13 @@ impl QuicEngine {
     pub fn new(ctx: TransportCtx, tun: Tun, cfg: &Config) -> Result<QuicEngine> {
         debug!("Creating a new QUIC engine");
 
-        let sock = bind_udp(&ctx.host, &ctx.profile)?;
-        let runtime = quinn::default_runtime()
-            .ok_or_else(|| Error::internal("Could not find the async runtime"))?;
-
-        let endpoint = quinn::Endpoint::new(quinn::EndpointConfig::default(), None, sock, runtime)
-            .map_err(|e| Error::transport(format!("Could not create the QUIC endpoint: {e}")))?;
+        let endpoint = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            None,
+            QuicSocket::bind(&ctx.host, &ctx.profile)?,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .map_err(|e| Error::transport(format!("Could not create the QUIC endpoint: {e}")))?;
 
         let ctx = Arc::new(EngineCtx {
             ctx,
@@ -185,7 +215,10 @@ impl QuicEngine {
             endpoint,
             routes: RwLock::new(RouteTable::default()),
             gws: Mutex::new(Vec::new()),
+            gateways: AtomicUsize::new(0),
+            revision: AtomicU64::new(0),
             access_token: tokio::sync::Mutex::new(None),
+            access_token_generation: AtomicU64::new(0),
             epoch_tx: watch::Sender::new(Epoch::default()),
             suspend: Mutex::new(SuspendDetector::new()),
         });
@@ -232,20 +265,27 @@ impl QuicEngine {
 
         self.ctx.reset_access_token();
 
-        let gateways = desired.len();
+        self.ctx.gateways.store(desired.len(), Ordering::Relaxed);
+        self.ctx.revision.store(cfg.revision, Ordering::Relaxed);
+
         let mut routes = RouteTable::default();
-        let mut conns = Vec::with_capacity(gateways);
+        let mut conns = Vec::with_capacity(desired.len());
 
         for gw_cfg in desired {
             let id = gw_cfg.id.clone();
 
             let gw = self.gws.entry(id).or_insert_with_key(|id| {
                 debug!("Adding QUIC gw: {id}");
-                QuicGateway::new(self.ctx.clone(), gw_cfg.clone(), gateways)
+                QuicGateway::new(self.ctx.clone(), gw_cfg.clone())
             });
 
             for cidr in &gw_cfg.cidrs {
-                routes.insert(cidr, gw.conn.clone());
+                if !routes.insert(cidr, gw.conn.clone()) {
+                    warn!(
+                        "The CIDR: {cidr} of the gw: {} already belongs to another one",
+                        gw_cfg.id
+                    );
+                }
             }
             conns.push(gw.conn.clone());
             gw.cfg = gw_cfg;
@@ -290,7 +330,7 @@ impl QuicEngine {
 }
 
 impl QuicGateway {
-    fn new(ctx: Arc<EngineCtx>, cfg: GatewayConfig, gateways: usize) -> QuicGateway {
+    fn new(ctx: Arc<EngineCtx>, cfg: GatewayConfig) -> QuicGateway {
         let conn = Arc::new(GatewayConn {
             conn: RwLock::new(None),
             err: Mutex::new(None),
@@ -303,7 +343,6 @@ impl QuicGateway {
                 ctx,
                 gw: conn.clone(),
                 cfg: cfg.clone(),
-                gateways,
             };
             let cancel = cancel.clone();
             async move {
@@ -332,13 +371,19 @@ impl QuicGateway {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        if let Some(conn) = conn {
-            conn.close(0u32.into(), b"");
+        if let Some(cur) = conn {
+            cur.conn.close(0u32.into(), b"");
         }
     }
 }
 
 impl EngineCtx {
+    fn get_datagram_buffer_size(&self) -> usize {
+        self.ctx
+            .profile
+            .get_quic_datagram_buffer_size(self.gateways.load(Ordering::Relaxed))
+    }
+
     fn get_gateway(&self, ip: &IpAddr) -> Option<Arc<GatewayConn>> {
         self.routes
             .read()
@@ -359,9 +404,14 @@ impl EngineCtx {
         let gws = lock(&self.gws);
 
         let mut ret = TransportStatus {
+            revision: self.revision.load(Ordering::Relaxed),
             gateways: gws.len() as u32,
             ..Default::default()
         };
+
+        if gws.is_empty() {
+            ret.err = Some(get_no_gateway_err());
+        }
 
         for gw in gws.iter() {
             if gw.is_connected() {
@@ -379,7 +429,7 @@ impl EngineCtx {
             }
         }
 
-        ret.is_connected = ret.gateways == 0 || ret.connected_gateways > 0;
+        ret.is_connected = ret.connected_gateways > 0;
 
         self.ctx.status_tx.send_if_modified(|cur| {
             if *cur == ret {
@@ -406,9 +456,9 @@ impl EngineCtx {
     }
 
     fn rebind(&self) -> Result<()> {
-        let sock = bind_udp(&self.ctx.host, &self.ctx.profile)?;
+        let sock = QuicSocket::bind(&self.ctx.host, &self.ctx.profile)?;
         self.endpoint
-            .rebind(sock)
+            .rebind_abstract(sock)
             .map_err(|e| Error::platform(format!("Could not rebind the QUIC endpoint: {e}")))
     }
 
@@ -416,8 +466,10 @@ impl EngineCtx {
     // the same time.
     async fn get_access_token(&self) -> Result<Arc<Zeroizing<String>>> {
         let mut cur = self.access_token.lock().await;
+        let generation = self.access_token_generation.load(Ordering::SeqCst);
 
         if let Some(cur) = cur.as_ref()
+            && cur.generation == generation
             && cur.created_at.elapsed() < ACCESS_TOKEN_TTL
         {
             return cur.ret.clone();
@@ -436,17 +488,16 @@ impl EngineCtx {
 
         *cur = Some(AccessToken {
             ret: ret.clone(),
+            generation,
             created_at: Instant::now(),
         });
 
         ret
     }
 
-    // reset_access_token does nothing if a request is still pending.
+    // reset_access_token also discards the result of the pending request.
     fn reset_access_token(&self) {
-        if let Ok(mut cur) = self.access_token.try_lock() {
-            *cur = None;
-        }
+        self.access_token_generation.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -454,7 +505,6 @@ struct GatewayRunner {
     ctx: Arc<EngineCtx>,
     gw: Arc<GatewayConn>,
     cfg: GatewayConfig,
-    gateways: usize,
 }
 
 impl GatewayRunner {
@@ -483,12 +533,14 @@ impl GatewayRunner {
             };
 
             let is_unauthenticated = match res {
-                Ok(conn) => {
+                Ok(cur) => {
                     debug!("Successfully connected to gw: {}", self.cfg.id);
+
+                    let conn = cur.conn.clone();
 
                     let connected_at = Instant::now();
                     self.gw.set_err(None);
-                    self.gw.set(Some(conn.clone()));
+                    self.gw.set(Some(cur));
                     self.ctx.update_status();
 
                     let is_lost = self.run_conn(&conn, &mut epoch_rx, epoch).await;
@@ -595,28 +647,52 @@ impl GatewayRunner {
     }
 
     async fn run_receive_loop(&self, conn: &quinn::Connection) {
+        let mut pkts: Vec<(Bytes, usize)> = Vec::new();
+
         loop {
-            let pkt = match conn.read_datagram().await {
-                Ok(pkt) => pkt,
-                Err(err) => {
-                    debug!("Could not receive msg: {err}");
-                    return;
-                }
+            // The packets that are already received are written at once.
+            let res = tokio::select! {
+                biased;
+                res = conn.read_datagram() => Some(res),
+                _ = std::future::ready(()), if !pkts.is_empty() => None,
             };
 
-            // Every Gateway can only send the packets of its own CIDRs.
-            match IpPacket::parse(&pkt) {
-                Some(ip) if self.ctx.is_owner(&self.gw, &ip.src) => {
-                    if self.ctx.tun.write(&pkt[..ip.len]).await.is_err() {
-                        return;
+            let is_lost = match res {
+                Some(Ok(pkt)) => {
+                    // Every Gateway can only send the packets of its own CIDRs.
+                    match IpPacket::parse(&pkt) {
+                        Some(ip) if self.ctx.is_owner(&self.gw, &ip.src) => {
+                            pkts.push((pkt, ip.len));
+                        }
+                        _ => self.ctx.tun.stats().add_rx_dropped(1),
                     }
+
+                    if pkts.len() < MAX_WRITE_PACKETS {
+                        continue;
+                    }
+                    false
                 }
-                _ => self.ctx.tun.stats().add_dropped(1),
+                Some(Err(err)) => {
+                    debug!("Could not receive msg: {err}");
+                    true
+                }
+                None => false,
+            };
+
+            if !pkts.is_empty() && self.ctx.tun.write(&pkts).await.is_err() {
+                return;
             }
+            pkts.clear();
+
+            if is_lost {
+                return;
+            }
+
+            tokio::task::consume_budget().await;
         }
     }
 
-    fn get_client_config(&self) -> quinn::ClientConfig {
+    fn get_client_config(&self, datagram_buffer_size: usize) -> quinn::ClientConfig {
         let keepalive = if self.cfg.keepalive_seconds == 0 {
             DEFAULT_KEEPALIVE
         } else {
@@ -624,7 +700,6 @@ impl GatewayRunner {
         };
 
         let profile = &self.ctx.ctx.profile;
-        let datagram_buffer_size = profile.get_quic_datagram_buffer_size(self.gateways);
 
         let mut transport = quinn::TransportConfig::default();
         transport
@@ -632,7 +707,9 @@ impl GatewayRunner {
             .max_concurrent_uni_streams(0u32.into())
             .max_idle_timeout(IDLE_TIMEOUT.try_into().ok())
             .keep_alive_interval(Some(keepalive.min(IDLE_TIMEOUT / 2)))
-            .initial_mtu(INITIAL_MTU)
+            .min_mtu(UDP_MTU)
+            .initial_mtu(UDP_MTU)
+            .mtu_discovery_config(None)
             .receive_window(profile.quic_receive_window.into())
             .stream_receive_window(profile.quic_stream_receive_window.into())
             .send_window(profile.quic_send_window)
@@ -645,7 +722,7 @@ impl GatewayRunner {
         ret
     }
 
-    async fn connect(&self) -> Result<quinn::Connection> {
+    async fn connect(&self) -> Result<ActiveConn> {
         let addrs = self.resolve().await?;
 
         let mut last_err = Error::transport(format!(
@@ -679,7 +756,7 @@ impl GatewayRunner {
         Err(last_err)
     }
 
-    async fn do_connect(&self, addr: SocketAddr, access_token: &str) -> Result<quinn::Connection> {
+    async fn do_connect(&self, addr: SocketAddr, access_token: &str) -> Result<ActiveConn> {
         let server_name = if self.cfg.hostname.is_empty() {
             addr.ip().to_string()
         } else {
@@ -690,10 +767,16 @@ impl GatewayRunner {
             Error::transport(format!("Could not dial QUIC gw: {}: {e}", self.cfg.id))
         };
 
+        let datagram_buffer_size = self.ctx.get_datagram_buffer_size();
+
         let conn = self
             .ctx
             .endpoint
-            .connect_with(self.get_client_config(), addr, &server_name)
+            .connect_with(
+                self.get_client_config(datagram_buffer_size),
+                addr,
+                &server_name,
+            )
             .map_err(|e| dial_err(&e))?
             .await
             .map_err(|e| dial_err(&e))?;
@@ -703,12 +786,11 @@ impl GatewayRunner {
                 "The gw does not support datagrams: {}",
                 self.cfg.id
             ))),
-            Some(size) => {
-                if size < MAX_QUICV0_MTU as usize {
-                    debug!("The largest packet of the gw: {} is: {size}", self.cfg.id);
-                }
-                do_init(&conn, access_token).await
-            }
+            Some(size) if size < self.cfg.mtu => Err(Error::transport(format!(
+                "The gw: {} does not support the MTU: {}. Its largest datagram is: {size}",
+                self.cfg.id, self.cfg.mtu
+            ))),
+            Some(_) => do_init(&conn, access_token).await,
         };
 
         if let Err(err) = res {
@@ -721,7 +803,10 @@ impl GatewayRunner {
             return Err(err);
         }
 
-        Ok(conn)
+        Ok(ActiveConn {
+            conn,
+            datagram_buffer_size,
+        })
     }
 
     // resolve returns the addresses of the hostname followed by the ones that
@@ -829,6 +914,7 @@ fn get_gateway_config(cfg: &Config, gw: &Gateway) -> Option<GatewayConfig> {
             .collect(),
         port: quicv0.port,
         keepalive_seconds: quicv0.keepalive_seconds,
+        mtu: cfg.get_mtu() as usize,
         cidrs: cfg.get_gateway_cidrs(gw),
     })
 }
@@ -881,12 +967,25 @@ async fn run_network_loop(ctx: Arc<EngineCtx>, cancel: CancellationToken) {
 }
 
 async fn run_tun_read_loop(ctx: Arc<EngineCtx>, mut tun: Tun, cancel: CancellationToken) {
+    let mut network_rx = ctx.ctx.network_rx.clone();
     let mut buf = [0u8; PACKET_BUF_SIZE];
     let mut arena = BytesMut::new();
 
     loop {
-        let mut n = tokio::select! {
+        tokio::select! {
             _ = cancel.cancelled() => return,
+            res = network_rx.wait_for(|s| s.is_available) => if res.is_err() {
+                return;
+            },
+        }
+
+        let mut n = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            res = network_rx.wait_for(|s| !s.is_available) => match res {
+                Ok(_) => continue,
+                Err(_) => return,
+            },
             res = tun.read(&mut buf) => match res {
                 Ok(n) => n,
                 Err(_) => return,
@@ -894,6 +993,8 @@ async fn run_tun_read_loop(ctx: Arc<EngineCtx>, mut tun: Tun, cancel: Cancellati
         };
 
         ctx.check_suspended();
+
+        let max_buffer_size = ctx.get_datagram_buffer_size();
 
         for i in 1..=MAX_READS {
             let is_sent = IpPacket::parse(&buf[..n])
@@ -903,10 +1004,10 @@ async fn run_tun_read_loop(ctx: Arc<EngineCtx>, mut tun: Tun, cancel: Cancellati
                         arena.reserve(ctx.ctx.profile.quic_read_buffer_size);
                     }
                     arena.extend_from_slice(&buf[..n]);
-                    gw.send(arena.split().freeze())
+                    gw.send(arena.split().freeze(), max_buffer_size)
                 });
             if !is_sent {
-                tun.stats().add_dropped(1);
+                tun.stats().add_tx_dropped(1);
             }
 
             if i == MAX_READS {
@@ -935,6 +1036,7 @@ mod tests {
             addresses: vec!["1.2.3.4".parse().unwrap(), "2001:db8::1".parse().unwrap()],
             port: 8443,
             keepalive_seconds: 0,
+            mtu: 1280,
             cidrs: vec!["10.1.0.0/16".parse().unwrap()],
         };
 
@@ -948,6 +1050,10 @@ mod tests {
 
         let mut other = cfg.clone();
         other.port = 443;
+        assert!(cfg.requires_reconnect(&other));
+
+        let mut other = cfg.clone();
+        other.mtu = 1200;
         assert!(cfg.requires_reconnect(&other));
 
         let mut other = cfg.clone();

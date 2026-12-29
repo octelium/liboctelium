@@ -14,17 +14,17 @@
 
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 mod darwin;
+mod flow;
 
 #[cfg(target_os = "macos")]
 pub use darwin::create_utun;
-#[cfg(any(target_os = "ios", target_os = "macos"))]
-pub use darwin::find_utun_fd;
+pub use flow::Flow;
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::io::Interest;
@@ -50,14 +50,26 @@ const PI_LEN: usize = 4;
 // A packet is dropped if the TUN interface does not accept it in time.
 const WRITE_TIMEOUT: Duration = Duration::from_millis(50);
 
+pub const MAX_WRITE_PACKETS: usize = 64;
+
 struct TunFd {
-    id: u64,
     fd: AsyncFd<OwnedFd>,
     has_pi: bool,
+    is_stalled: AtomicBool,
+}
+
+enum TunIO {
+    Fd(TunFd),
+    Flow(Arc<Flow>),
+}
+
+struct TunDev {
+    id: u64,
+    io: TunIO,
 }
 
 struct TunInner {
-    fd_tx: watch::Sender<Option<Arc<TunFd>>>,
+    dev_tx: watch::Sender<Option<Arc<TunDev>>>,
     failed_tx: watch::Sender<u64>,
     cur_id: AtomicU64,
     stats: Arc<Stats>,
@@ -69,8 +81,8 @@ struct TunInner {
 // keeps its own view of the current file descriptor.
 pub struct Tun {
     inner: Arc<TunInner>,
-    fd_rx: watch::Receiver<Option<Arc<TunFd>>>,
-    cur: Option<Arc<TunFd>>,
+    dev_rx: watch::Receiver<Option<Arc<TunDev>>>,
+    cur: Option<Arc<TunDev>>,
     failed_id: u64,
 }
 
@@ -93,7 +105,7 @@ impl Clone for Tun {
 }
 
 impl TunFd {
-    fn new(id: u64, fd: OwnedFd) -> Result<TunFd> {
+    fn new(fd: OwnedFd) -> Result<TunFd> {
         set_nonblocking(fd.as_raw_fd()).map_err(|e| {
             Error::platform(format!("Could not set the TUN device as non-blocking: {e}"))
         })?;
@@ -103,7 +115,11 @@ impl TunFd {
 
         let has_pi = has_packet_info(fd.get_ref().as_raw_fd());
 
-        Ok(TunFd { id, fd, has_pi })
+        Ok(TunFd {
+            fd,
+            has_pi,
+            is_stalled: AtomicBool::new(false),
+        })
     }
 
     fn try_read(&self, buf: &mut [u8]) -> io::Result<usize> {
@@ -130,8 +146,15 @@ impl TunFd {
 
     async fn write(&self, pkt: &[u8]) -> io::Result<()> {
         match self.try_write(pkt) {
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-            ret => return ret,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                if self.is_stalled.load(Ordering::Relaxed) {
+                    return Err(err);
+                }
+            }
+            ret => {
+                self.is_stalled.store(false, Ordering::Relaxed);
+                return ret;
+            }
         }
 
         tokio::time::timeout(WRITE_TIMEOUT, async {
@@ -144,31 +167,60 @@ impl TunFd {
             }
         })
         .await
-        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+        .unwrap_or_else(|_| {
+            self.is_stalled.store(true, Ordering::Relaxed);
+            Err(io::ErrorKind::TimedOut.into())
+        })
+    }
+}
+
+impl TunIO {
+    fn try_read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            TunIO::Fd(fd) => fd.try_read(buf),
+            TunIO::Flow(flow) => flow
+                .try_read(buf)
+                .ok_or_else(|| io::ErrorKind::WouldBlock.into()),
+        }
+    }
+
+    async fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            TunIO::Fd(fd) => fd.read(buf).await,
+            TunIO::Flow(flow) => Ok(flow.read(buf).await),
+        }
     }
 }
 
 impl Tun {
     pub fn new(fd: OwnedFd, stats: Arc<Stats>) -> Result<Tun> {
+        Ok(Tun::from_io(TunIO::Fd(TunFd::new(fd)?), stats))
+    }
+
+    pub fn from_flow(flow: Arc<Flow>, stats: Arc<Stats>) -> Tun {
+        Tun::from_io(TunIO::Flow(flow), stats)
+    }
+
+    fn from_io(io: TunIO, stats: Arc<Stats>) -> Tun {
         let id = 1;
-        let (fd_tx, _) = watch::channel(Some(Arc::new(TunFd::new(id, fd)?)));
+        let (dev_tx, _) = watch::channel(Some(Arc::new(TunDev { id, io })));
         let (failed_tx, _) = watch::channel(0);
 
-        Ok(Tun::from_inner(Arc::new(TunInner {
-            fd_tx,
+        Tun::from_inner(Arc::new(TunInner {
+            dev_tx,
             failed_tx,
             cur_id: AtomicU64::new(id),
             stats,
-        })))
+        }))
     }
 
     fn from_inner(inner: Arc<TunInner>) -> Tun {
-        let mut fd_rx = inner.fd_tx.subscribe();
-        fd_rx.mark_changed();
+        let mut dev_rx = inner.dev_tx.subscribe();
+        dev_rx.mark_changed();
 
         Tun {
             inner,
-            fd_rx,
+            dev_rx,
             cur: None,
             failed_id: 0,
         }
@@ -176,23 +228,26 @@ impl Tun {
 
     pub fn swap(&self, fd: OwnedFd) -> Result<()> {
         let id = self.inner.cur_id.load(Ordering::Acquire) + 1;
-        let fd = Arc::new(TunFd::new(id, fd)?);
+        let dev = Arc::new(TunDev {
+            id,
+            io: TunIO::Fd(TunFd::new(fd)?),
+        });
 
         let mut ret = Ok(());
-        self.inner.fd_tx.send_modify(|cur| {
+        self.inner.dev_tx.send_modify(|cur| {
             if cur.is_none() {
                 ret = Err(Error::invalid_state("The TUN device is closed"));
                 return;
             }
             self.inner.cur_id.store(id, Ordering::Release);
-            *cur = Some(fd);
+            *cur = Some(dev);
         });
 
         ret
     }
 
     pub fn close(&self) {
-        self.inner.fd_tx.send_replace(None);
+        self.inner.dev_tx.send_replace(None);
     }
 
     pub fn stats(&self) -> &Arc<Stats> {
@@ -222,10 +277,10 @@ impl Tun {
         self.inner.set_failed(id);
     }
 
-    // get_current returns the current file descriptor unless it has failed.
-    fn get_current(&mut self) -> io::Result<Option<Arc<TunFd>>> {
-        if self.fd_rx.has_changed().map_err(|_| get_closed_err())? {
-            self.cur = self.fd_rx.borrow_and_update().clone();
+    // get_current returns the current device unless it has failed.
+    fn get_current(&mut self) -> io::Result<Option<Arc<TunDev>>> {
+        if self.dev_rx.has_changed().map_err(|_| get_closed_err())? {
+            self.cur = self.dev_rx.borrow_and_update().clone();
         }
 
         match &self.cur {
@@ -240,13 +295,13 @@ impl Tun {
     pub async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             let Some(cur) = self.get_current()? else {
-                self.fd_rx.changed().await.map_err(|_| get_closed_err())?;
-                self.fd_rx.mark_changed();
+                self.dev_rx.changed().await.map_err(|_| get_closed_err())?;
+                self.dev_rx.mark_changed();
                 continue;
             };
 
             tokio::select! {
-                res = cur.read(buf) => match res {
+                res = cur.io.read(buf) => match res {
                     Ok(n) if n > 0 => {
                         self.inner.stats.add_tx(n);
                         return Ok(n);
@@ -255,9 +310,9 @@ impl Tun {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     Err(e) => self.set_failed(cur.id, Some(e)),
                 },
-                res = self.fd_rx.changed() => {
+                res = self.dev_rx.changed() => {
                     res.map_err(|_| get_closed_err())?;
-                    self.fd_rx.mark_changed();
+                    self.dev_rx.mark_changed();
                 }
             }
         }
@@ -267,7 +322,7 @@ impl Tun {
     pub fn try_read(&mut self, buf: &mut [u8]) -> Option<usize> {
         let cur = self.get_current().ok()??;
 
-        match cur.try_read(buf) {
+        match cur.io.try_read(buf) {
             Ok(n) if n > 0 => {
                 self.inner.stats.add_tx(n);
                 Some(n)
@@ -276,25 +331,35 @@ impl Tun {
         }
     }
 
-    // write writes a single packet to the TUN interface. The packet is dropped
-    // on failure.
-    pub async fn write(&self, pkt: &[u8]) -> io::Result<()> {
-        let Some(cur) = self.inner.fd_tx.borrow().clone() else {
+    // write writes the packets given their lengths to the TUN interface. The
+    // packets that cannot be written are dropped.
+    pub async fn write<T: AsRef<[u8]>>(&self, pkts: &[(T, usize)]) -> io::Result<()> {
+        let Some(cur) = self.inner.dev_tx.borrow().clone() else {
             return Err(get_closed_err());
         };
 
-        match cur.write(pkt).await {
-            Ok(()) => {
-                self.inner.stats.add_rx(pkt.len());
-            }
-            Err(e) => {
-                self.inner.stats.add_dropped(1);
-                debug!("Could not write to the TUN device: {e}");
+        let stats = &self.inner.stats;
 
-                if is_closed_err(&e) && self.inner.set_failed(cur.id) {
-                    warn!("The TUN device no longer accepts packets: {e}");
+        match &cur.io {
+            TunIO::Fd(fd) => {
+                for (pkt, len) in pkts {
+                    match fd.write(&pkt.as_ref()[..*len]).await {
+                        Ok(()) => stats.add_rx(*len),
+                        Err(e) => {
+                            stats.add_rx_dropped(1);
+                            debug!("Could not write to the TUN device: {e}");
+
+                            if is_closed_err(&e) && self.inner.set_failed(cur.id) {
+                                warn!("The TUN device no longer accepts packets: {e}");
+                            }
+                        }
+                    }
                 }
             }
+            TunIO::Flow(flow) => match flow.write(pkts) {
+                Ok(()) => pkts.iter().for_each(|(_, len)| stats.add_rx(*len)),
+                Err(_) => return Err(get_closed_err()),
+            },
         }
 
         Ok(())
@@ -577,7 +642,7 @@ mod tests {
 
         tun.close();
         assert!(tun.read(&mut buf).await.is_err());
-        assert!(tun.write(b"x").await.is_err());
+        assert!(tun.write(&[(b"x", 1)]).await.is_err());
     }
 
     #[tokio::test]
@@ -590,7 +655,7 @@ mod tests {
 
         os_a.send(b"one").unwrap();
         assert_eq!(reader.read(&mut buf).await.unwrap(), 3);
-        writer.write(b"two").await.unwrap();
+        writer.write(&[(b"two", 3)]).await.unwrap();
         assert_eq!(os_a.recv(&mut buf).unwrap(), 3);
 
         let (b, os_b) = UnixDatagram::pair().unwrap();
@@ -599,7 +664,7 @@ mod tests {
         assert_eq!(reader.read(&mut buf).await.unwrap(), 5);
         assert!(os_a.send(b"x").is_err());
 
-        writer.write(b"four").await.unwrap();
+        writer.write(&[(b"four", 4)]).await.unwrap();
         assert_eq!(os_b.recv(&mut buf).unwrap(), 4);
     }
 
@@ -611,8 +676,8 @@ mod tests {
         let tun = Tun::new(a.into(), Arc::new(Stats::default())).unwrap();
 
         drop(os_a);
-        tun.write(b"x").await.unwrap();
-        assert_eq!(tun.stats().get().dropped_packets, 1);
+        tun.write(&[(b"x", 1)]).await.unwrap();
+        assert_eq!(tun.stats().get().rx_dropped_packets, 1);
         tokio::time::timeout(TIMEOUT, tun.wait_failed())
             .await
             .unwrap();
@@ -620,7 +685,7 @@ mod tests {
         let (b, os_b) = UnixDatagram::pair().unwrap();
         tun.swap(b.into()).unwrap();
         assert!(!tun.inner.set_failed(1));
-        tun.write(b"y").await.unwrap();
+        tun.write(&[(b"y", 1)]).await.unwrap();
         assert!(
             tokio::time::timeout(Duration::from_millis(50), tun.wait_failed())
                 .await
@@ -654,10 +719,22 @@ mod tests {
         let (a, os_a) = UnixDatagram::pair().unwrap();
         let tun = Tun::new(a.into(), Arc::new(Stats::default())).unwrap();
 
-        while tun.stats().get().dropped_packets == 0 {
-            tun.write(&[0u8; 1024]).await.unwrap();
+        let pkt = ([0u8; 1024], 1024);
+        while tun.stats().get().rx_dropped_packets == 0 {
+            tun.write(&[pkt]).await.unwrap();
         }
 
-        drop(os_a);
+        let start = tokio::time::Instant::now();
+        tun.write(&[pkt; 100]).await.unwrap();
+        assert!(start.elapsed() < WRITE_TIMEOUT * 10);
+        assert_eq!(tun.stats().get().rx_dropped_packets, 101);
+
+        let rx_packets = tun.stats().get().rx_packets;
+        let mut buf = [0u8; 1024];
+        while tun.stats().get().rx_packets == rx_packets {
+            os_a.recv(&mut buf).unwrap();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            tun.write(&[pkt]).await.unwrap();
+        }
     }
 }

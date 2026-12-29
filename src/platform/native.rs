@@ -15,6 +15,7 @@
 use std::os::fd::OwnedFd;
 
 use ipnetwork::IpNetwork;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use super::NetworkInfo;
@@ -47,6 +48,7 @@ pub trait Interface {
 
 pub struct NativePlatform {
     device_name: String,
+    cancel: CancellationToken,
     dev: Option<Device<OSInterface>>,
 }
 
@@ -61,11 +63,14 @@ struct Device<T> {
 }
 
 impl NativePlatform {
-    pub fn new(device_name: &str) -> Result<NativePlatform> {
+    // new returns the platform given the token that interrupts applying the
+    // configs. The interface is still cleaned up afterwards.
+    pub fn new(device_name: &str, cancel: CancellationToken) -> Result<NativePlatform> {
         OSInterface::validate_name(device_name)?;
 
         Ok(NativePlatform {
             device_name: device_name.to_string(),
+            cancel,
             dev: None,
         })
     }
@@ -79,7 +84,7 @@ impl NativePlatform {
         debug!("Creating TUN device: {} mtu: {}", self.device_name, cfg.mtu);
 
         // The interface is removed along with its file descriptor on failure.
-        let (fd, iface) = OSInterface::create(&self.device_name)?;
+        let (fd, iface) = OSInterface::create(&self.device_name, self.cancel.clone())?;
         if iface.name() != self.device_name {
             debug!("Real TUN device name is now: {}", iface.name());
         }

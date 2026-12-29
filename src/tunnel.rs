@@ -33,9 +33,10 @@ use crate::profile::Profile;
 use crate::quicv0::{self, TLSOpts};
 use crate::stats::{Snapshot, Stats};
 use crate::transport::{Transport, TransportCtx, TransportStatus};
-use crate::tun::Tun;
+use crate::tun::{Flow, Tun};
 
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+// CLOSE_TIMEOUT is enough for the transport and the interface to be cleaned up.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 const MAX_BLOCKING_THREADS: usize = 4;
@@ -58,6 +59,7 @@ pub struct Tunnel {
     config_tx: watch::Sender<Option<Arc<Config>>>,
     network_tx: watch::Sender<NetworkState>,
     stats: Arc<Stats>,
+    flow: Option<Arc<Flow>>,
     cancel: CancellationToken,
     controller: Mutex<Option<JoinHandle<()>>>,
     is_closed: AtomicBool,
@@ -85,19 +87,28 @@ impl Tunnel {
             .build()
             .map_err(|e| Error::internal(format!("Could not create the async runtime: {e}")))?;
 
-        let platform = Platform::new(opts.platform, host.clone(), &opts.device_name)?;
+        let cancel = CancellationToken::new();
+        let platform = Platform::new(
+            opts.platform,
+            host.clone(),
+            &opts.device_name,
+            cancel.clone(),
+        )?;
 
         let (config_tx, config_rx) = watch::channel(None);
         let (network_tx, network_rx) = watch::channel(NetworkState::default());
         let (status_tx, status_rx) = watch::channel(TransportStatus::default());
 
         let stats = Arc::new(Stats::default());
-        let cancel = CancellationToken::new();
+        let flow = host
+            .has_flow()
+            .then(|| Flow::new(host.clone(), stats.clone()));
 
         let controller = Controller {
             host: host.clone(),
             platform,
             stats: stats.clone(),
+            flow: flow.clone(),
             config_rx,
             network_rx: network_rx.clone(),
             status_rx,
@@ -117,6 +128,8 @@ impl Tunnel {
             network_info: None,
             state: State::Idle,
             err: None,
+            applied: 0,
+            revision: 0,
             sent: None,
             retry_at: None,
             retries: 0,
@@ -131,6 +144,7 @@ impl Tunnel {
             config_tx,
             network_tx,
             stats,
+            flow,
             cancel,
             controller: Mutex::new(Some(handle)),
             is_closed: AtomicBool::new(false),
@@ -150,11 +164,31 @@ impl Tunnel {
         &self.host
     }
 
-    pub fn set_config(&self, cfg: Config) -> Result<()> {
+    // set_config returns the revision of the config.
+    pub fn set_config(&self, mut cfg: Config) -> Result<u64> {
         self.check_closed()?;
         cfg.get_network_config()?;
 
-        self.config_tx.send_replace(Some(Arc::new(cfg)));
+        let mut ret = 0;
+        self.config_tx.send_modify(|cur| {
+            ret = cur.as_ref().map_or(0, |cur| cur.revision) + 1;
+            cfg.revision = ret;
+            *cur = Some(Arc::new(cfg));
+        });
+
+        Ok(ret)
+    }
+
+    pub fn send_packets<'a>(&self, pkts: impl Iterator<Item = &'a [u8]>) -> Result<()> {
+        self.check_closed()?;
+
+        let Some(flow) = &self.flow else {
+            return Err(Error::unsupported(
+                "The packets are not exchanged with the host",
+            ));
+        };
+
+        flow.push(pkts);
 
         Ok(())
     }
@@ -235,6 +269,7 @@ struct Controller {
     host: Arc<Host>,
     platform: Platform,
     stats: Arc<Stats>,
+    flow: Option<Arc<Flow>>,
     config_rx: watch::Receiver<Option<Arc<Config>>>,
     network_rx: watch::Receiver<NetworkState>,
     status_rx: watch::Receiver<TransportStatus>,
@@ -250,7 +285,11 @@ struct Controller {
     network_info: Option<NetworkInfo>,
     state: State,
     err: Option<Error>,
-    sent: Option<(State, Option<Error>)>,
+    // The revision of the last config that is applied.
+    applied: u64,
+    // The last applied revision that is also used by the transport.
+    revision: u64,
+    sent: Option<(State, Option<Error>, u64)>,
     retry_at: Option<Instant>,
     retries: u32,
 }
@@ -342,6 +381,7 @@ impl Controller {
         match self.do_reconcile(&cfg).await {
             Ok(()) => {
                 self.err = None;
+                self.applied = cfg.revision;
                 self.retries = 0;
                 self.update_state();
             }
@@ -434,6 +474,10 @@ impl Controller {
                 self.net_cfg = None;
                 return Err(err);
             }
+        } else if self.tun.is_none()
+            && let Some(flow) = &self.flow
+        {
+            self.tun = Some(Tun::from_flow(flow.clone(), self.stats.clone()));
         }
 
         self.is_stale = !self.platform.is_applied(&net_cfg);
@@ -475,21 +519,28 @@ impl Controller {
         self.state = self.get_state();
 
         let status = self.status_rx.borrow().clone();
-        self.stats.set_state(self.state as u32);
+        if status.revision >= self.applied {
+            self.revision = self.applied;
+        }
+
+        self.stats.set_state(self.state as u32, self.revision);
         self.stats
             .set_gateways(status.gateways, status.connected_gateways);
 
         let err = self.err.clone().or(status.err);
 
-        let cur = Some((self.state, err.clone()));
+        let cur = Some((self.state, err.clone(), self.revision));
         if self.sent == cur {
             return;
         }
 
-        debug!("Tunnel state: {:?} err: {:?}", self.state, err);
+        debug!(
+            "Tunnel state: {:?} revision: {} err: {:?}",
+            self.state, self.revision, err
+        );
 
         self.sent = cur;
-        self.host.send_state(self.state, err);
+        self.host.send_state(self.state, err, self.revision);
     }
 
     async fn stop_transport(&mut self) {

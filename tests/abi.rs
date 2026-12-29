@@ -70,29 +70,117 @@ fn get_rust_layout() -> Vec<(String, String, usize)> {
         fields!(octelium_network_info_t: device_name => device_name, mtu => mtu,
             is_dns_configured => is_dns_configured),
         fields!(octelium_event_t: type => typ, state => state, error => error,
-            log_level => log_level, created_at => created_at, message => message,
-            network_info => network_info),
+            log_level => log_level, created_at => created_at, revision => revision,
+            message => message, network_info => network_info),
         fields!(octelium_stats_t: state => state, gateways => gateways,
-            connected_gateways => connected_gateways, tx_packets => tx_packets,
-            tx_bytes => tx_bytes, rx_packets => rx_packets, rx_bytes => rx_bytes,
-            dropped_packets => dropped_packets),
+            connected_gateways => connected_gateways, revision => revision,
+            tx_packets => tx_packets, tx_bytes => tx_bytes, rx_packets => rx_packets,
+            rx_bytes => rx_bytes, tx_dropped_packets => tx_dropped_packets,
+            rx_dropped_packets => rx_dropped_packets),
+        fields!(octelium_packet_t: data => data, len => len),
         fields!(octelium_tunnel_opts_t: ctx => ctx, on_event => on_event,
-            on_request => on_request, protect_socket => protect_socket, platform => platform,
+            on_request => on_request, protect_socket => protect_socket,
+            read_packets => read_packets, write_packets => write_packets, platform => platform,
             log_level => log_level, device_name => device_name, root_certs => root_certs,
             insecure_tls => insecure_tls),
     ]
     .concat()
 }
 
+macro_rules! signatures {
+    ($($f:ident: $t:ident => $c:literal),* $(,)?) => {{
+        $(let _: $t = $f;)*
+        vec![$((stringify!($f), $c),)*]
+    }};
+}
+
+// get_signatures returns the C types of the functions. Their Rust types are
+// checked while compiling.
+fn get_signatures() -> Vec<(&'static str, &'static str)> {
+    signatures!(
+        octelium_abi_version: octelium_abi_version_fn => "uint32_t (*)(void)",
+        octelium_version: octelium_version_fn => "const char *(*)(void)",
+        octelium_last_error: octelium_last_error_fn => "const char *(*)(void)",
+        octelium_tunnel_new: octelium_tunnel_new_fn =>
+            "int32_t (*)(uint32_t, const octelium_tunnel_opts_t *, uint64_t *)",
+        octelium_tunnel_set_config: octelium_tunnel_set_config_fn =>
+            "int32_t (*)(uint64_t, const octelium_config_t *, uint64_t *)",
+        octelium_tunnel_set_network_state: octelium_tunnel_set_network_state_fn =>
+            "int32_t (*)(uint64_t, const octelium_network_state_t *)",
+        octelium_tunnel_complete_request: octelium_tunnel_complete_request_fn =>
+            "int32_t (*)(uint64_t, uint64_t, const octelium_response_t *)",
+        octelium_tunnel_send_packets: octelium_tunnel_send_packets_fn =>
+            "int32_t (*)(uint64_t, const octelium_packet_t *, size_t)",
+        octelium_tunnel_get_stats: octelium_tunnel_get_stats_fn =>
+            "int32_t (*)(uint64_t, octelium_stats_t *)",
+        octelium_tunnel_free: octelium_tunnel_free_fn => "void (*)(uint64_t)",
+    )
+}
+
+const CALLBACKS: [(&str, &str); 5] = [
+    ("on_event", "void (*)(void *, const octelium_event_t *)"),
+    (
+        "on_request",
+        "void (*)(void *, uint64_t, const octelium_request_t *)",
+    ),
+    ("protect_socket", "int32_t (*)(void *, int32_t)"),
+    ("read_packets", "void (*)(void *)"),
+    (
+        "write_packets",
+        "void (*)(void *, const octelium_packet_t *, size_t)",
+    ),
+];
+
+// get_constants returns the constants of src/abi.rs.
+fn get_constants() -> Vec<(&'static str, i64)> {
+    include_str!("../src/abi.rs")
+        .lines()
+        .filter_map(|l| l.strip_prefix("pub const ")?.split_once(':'))
+        .filter_map(|(name, l)| {
+            let val = l.split_once('=')?.1.trim().trim_end_matches(';');
+            Some((name, val.parse().ok()?))
+        })
+        .collect()
+}
+
+#[test]
+fn test_c_constants() {
+    let constants = get_constants();
+    let header = include_str!("../include/octelium.h");
+
+    for name in header
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|s| {
+            s.starts_with("OCTELIUM_") && !["OCTELIUM_H", "OCTELIUM_ABI_VERSION"].contains(s)
+        })
+    {
+        assert!(constants.iter().any(|(n, _)| *n == name), "{name}");
+    }
+}
+
 // test_c_layout compiles a C program against include/octelium.h and checks
-// that the layout of every struct is identical to that of the Rust types.
+// that the constants, the signatures and the layout of every struct are
+// identical to those of the Rust ones.
 #[test]
 fn test_c_layout() {
     let layout = get_rust_layout();
+    let constants = get_constants();
+    assert!(!constants.is_empty());
 
     let mut src = String::from(
         "#include <stddef.h>\n#include <stdio.h>\n#include \"octelium.h\"\nint main(void) {\n",
     );
+    for (f, t) in get_signatures() {
+        src += &format!("_Static_assert(_Generic(&{f}, {t}: 1, default: 0), \"{f}\");\n");
+    }
+    for (f, t) in CALLBACKS {
+        src += &format!(
+            "_Static_assert(_Generic(((octelium_tunnel_opts_t *)0)->{f}, {t}: 1, default: 0), \"{f}\");\n"
+        );
+    }
+    for (name, val) in &constants {
+        src += &format!("_Static_assert({name} == {val}, \"{name}\");\n");
+    }
     for (t, f, _) in &layout {
         if f.is_empty() {
             src += &format!("printf(\"{t}. %zu\\n\", sizeof({t}));\n");
@@ -100,11 +188,7 @@ fn test_c_layout() {
             src += &format!("printf(\"{t}.{f} %zu\\n\", offsetof({t}, {f}));\n");
         }
     }
-    src += "printf(\"abi %u\\n\", (unsigned)OCTELIUM_ABI_VERSION);\n\
-         printf(\"err %d\\n\", OCTELIUM_ERR_INTERNAL);\n\
-         printf(\"state %d\\n\", OCTELIUM_STATE_FAILED);\n\
-         printf(\"event %d\\n\", OCTELIUM_EVENT_NETWORK);\n\
-         return 0;\n}\n";
+    src += "printf(\"abi %u\\n\", (unsigned)OCTELIUM_ABI_VERSION);\nreturn 0;\n}\n";
 
     let dir = std::env::temp_dir().join(format!("octelium-abi-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -140,9 +224,6 @@ fn test_c_layout() {
     }
 
     assert_eq!(c["abi"], OCTELIUM_ABI_VERSION as usize);
-    assert_eq!(c["err"], OCTELIUM_ERR_INTERNAL as usize);
-    assert_eq!(c["state"], OCTELIUM_STATE_FAILED as usize);
-    assert_eq!(c["event"], OCTELIUM_EVENT_NETWORK as usize);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -184,6 +265,17 @@ fn test_tunnel_new() {
     invalid.platform = 9;
     let ret = unsafe { octelium_tunnel_new(OCTELIUM_ABI_VERSION, &invalid, &mut tunnel) };
     assert_eq!(ret, OCTELIUM_ERR_INVALID_ARGUMENT);
+
+    let mut invalid = opts;
+    invalid.read_packets = Some(read_packets_noop);
+    let ret = unsafe { octelium_tunnel_new(OCTELIUM_ABI_VERSION, &invalid, &mut tunnel) };
+    assert_eq!(ret, OCTELIUM_ERR_INVALID_ARGUMENT);
+
+    invalid.write_packets = Some(write_packets_noop);
+    invalid.platform = OCTELIUM_PLATFORM_NATIVE;
+    let ret = unsafe { octelium_tunnel_new(OCTELIUM_ABI_VERSION, &invalid, &mut tunnel) };
+    assert_eq!(ret, OCTELIUM_ERR_INVALID_ARGUMENT);
+    assert!(get_last_error().contains("HOST"), "{}", get_last_error());
 
     let mut invalid = opts;
     invalid.log_level = 9;
@@ -228,7 +320,7 @@ fn test_set_config_validation() {
     let tunnel = guard.id();
 
     assert_eq!(
-        unsafe { octelium_tunnel_set_config(tunnel, std::ptr::null()) },
+        unsafe { octelium_tunnel_set_config(tunnel, std::ptr::null(), std::ptr::null_mut()) },
         OCTELIUM_ERR_INVALID_ARGUMENT
     );
 
@@ -277,6 +369,13 @@ fn test_set_config_validation() {
         (
             Box::new(|s| s.dns_servers = vec!["x".to_string()]),
             "Invalid IP address",
+        ),
+        (
+            Box::new(|s| {
+                s.dns_mode = OCTELIUM_DNS_MODE_FULL;
+                s.dns_servers.clear();
+            }),
+            "no DNS server",
         ),
         (
             Box::new(|s| s.gateways[0].cidrs = vec!["10.0.0.0/33".to_string()]),
@@ -399,13 +498,20 @@ fn test_platform_failure() {
     let tun = TunPair::new();
     host.tun_fd.store(tun.fd(), Ordering::SeqCst);
 
+    let revision = get_valid_spec().apply_revision(tunnel);
+    let ev = host.wait_revision(revision, TIMEOUT);
+    assert_eq!(ev.state, OCTELIUM_STATE_CONNECTING, "{ev:?}");
+    assert_eq!(ev.error, OCTELIUM_OK, "{ev:?}");
+    assert_eq!(get_stats(tunnel).revision, revision);
+
+    let pkt = octelium_packet_t {
+        data: std::ptr::null(),
+        len: 0,
+    };
     assert_eq!(
-        get_valid_spec().apply(tunnel),
-        OCTELIUM_OK,
-        "{}",
-        get_last_error()
+        unsafe { octelium_tunnel_send_packets(tunnel, &pkt, 1) },
+        OCTELIUM_ERR_UNSUPPORTED
     );
-    host.wait_state(OCTELIUM_STATE_CONNECTED, TIMEOUT);
 }
 
 static FREE_FROM_CALLBACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -433,6 +539,8 @@ fn test_free_from_callback() {
         on_event: Some(on_event_free),
         on_request: Some(on_request_noop),
         protect_socket: None,
+        read_packets: None,
+        write_packets: None,
         platform: OCTELIUM_PLATFORM_HOST,
         log_level: OCTELIUM_LOG_LEVEL_ERROR,
         device_name: std::ptr::null(),
@@ -465,6 +573,8 @@ fn test_free_pending_request() {
         on_event: Some(on_event_noop),
         on_request: Some(on_request_noop),
         protect_socket: None,
+        read_packets: None,
+        write_packets: None,
         platform: OCTELIUM_PLATFORM_HOST,
         log_level: OCTELIUM_LOG_LEVEL_ERROR,
         device_name: std::ptr::null(),
@@ -495,6 +605,15 @@ fn test_free_pending_request() {
         unsafe { octelium_tunnel_complete_request(tunnel, 1, &resp) },
         OCTELIUM_ERR_NOT_FOUND
     );
+}
+
+unsafe extern "C" fn read_packets_noop(_ctx: *mut c_void) {}
+
+unsafe extern "C" fn write_packets_noop(
+    _ctx: *mut c_void,
+    _packets: *const octelium_packet_t,
+    _packets_len: usize,
+) {
 }
 
 unsafe extern "C" fn on_event_noop(_ctx: *mut c_void, _event: *const octelium_event_t) {}

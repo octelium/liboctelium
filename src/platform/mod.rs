@@ -27,6 +27,7 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::config::NetworkConfig;
@@ -64,22 +65,33 @@ pub enum Platform {
 }
 
 impl Platform {
-    pub fn new(mode: PlatformMode, host: Arc<Host>, device_name: &str) -> Result<Platform> {
+    pub fn new(
+        mode: PlatformMode,
+        host: Arc<Host>,
+        device_name: &str,
+        cancel: CancellationToken,
+    ) -> Result<Platform> {
         match mode {
-            PlatformMode::Host => Ok(Platform::Host(HostPlatform {
-                host,
-                generation: 0,
-            })),
+            PlatformMode::Host => {
+                let _ = (device_name, cancel);
+                Ok(Platform::Host(HostPlatform {
+                    host,
+                    generation: 0,
+                }))
+            }
             PlatformMode::Native => {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 {
                     let _ = host;
-                    Ok(Platform::Native(native::NativePlatform::new(device_name)?))
+                    Ok(Platform::Native(native::NativePlatform::new(
+                        device_name,
+                        cancel,
+                    )?))
                 }
 
                 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 {
-                    let _ = (host, device_name);
+                    let _ = (host, device_name, cancel);
                     Err(Error::unsupported(
                         "The native platform mode is not supported on this OS",
                     ))
@@ -160,10 +172,8 @@ impl HostPlatform {
             })?;
 
         match resp {
-            Response::ApplyNetworkConfig { tun_fd: Some(fd) } => Ok(Some(fd)),
-            _ => Err(Error::platform(
-                "The platform did not provide the TUN file descriptor",
-            )),
+            Response::ApplyNetworkConfig { tun_fd } => Ok(tun_fd),
+            _ => Err(Error::internal("Invalid response type")),
         }
     }
 }

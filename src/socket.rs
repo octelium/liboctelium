@@ -83,3 +83,85 @@ pub fn get_domain(addr: &SocketAddr) -> Domain {
         SocketAddr::V6(_) => Domain::IPV6,
     }
 }
+
+// is_segmentation_err returns whether the coalesced datagrams have to be sent
+// separately. The ones that exceed the MTU of the network can only be fragmented
+// in this case.
+pub fn is_segmentation_err(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EIO | libc::EINVAL | libc::EMSGSIZE)
+    )
+}
+
+// allow_fragmentation reverts the path MTU discovery options that are set by
+// quinn-udp since the MTU of the tunnel does not depend on that of the path.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn allow_fragmentation(sock: &std::net::UdpSocket) -> io::Result<()> {
+    let fd = sock.as_raw_fd();
+    let is_ipv6 = sock.local_addr()?.is_ipv6();
+
+    set_sockopt(
+        fd,
+        libc::IPPROTO_IP,
+        libc::IP_MTU_DISCOVER,
+        libc::IP_PMTUDISC_WANT,
+    )?;
+
+    if is_ipv6 {
+        set_sockopt(
+            fd,
+            libc::IPPROTO_IPV6,
+            libc::IPV6_MTU_DISCOVER,
+            libc::IPV6_PMTUDISC_WANT,
+        )?;
+        set_sockopt(fd, libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG, 0)?;
+    }
+
+    Ok(())
+}
+
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+pub fn allow_fragmentation(sock: &std::net::UdpSocket) -> io::Result<()> {
+    let fd = sock.as_raw_fd();
+    let is_ipv6 = sock.local_addr()?.is_ipv6();
+
+    if is_ipv6 {
+        return set_sockopt(fd, libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG, 0);
+    }
+
+    set_sockopt(fd, libc::IPPROTO_IP, libc::IP_DONTFRAG, 0)
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "ios",
+    target_os = "macos"
+)))]
+pub fn allow_fragmentation(_sock: &std::net::UdpSocket) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "ios",
+    target_os = "macos"
+))]
+fn set_sockopt(fd: i32, level: i32, name: i32, val: i32) -> io::Result<()> {
+    let ret = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            name,
+            &val as *const i32 as *const libc::c_void,
+            std::mem::size_of::<i32>() as libc::socklen_t,
+        )
+    };
+    if ret != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(())
+}

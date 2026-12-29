@@ -13,8 +13,9 @@
 // limitations under the License.
 
 use std::io::{self, IoSliceMut};
+use std::mem::MaybeUninit;
 use std::net::{IpAddr, SocketAddr};
-use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -26,7 +27,7 @@ use tracing::debug;
 use crate::errors::{Error, Result};
 use crate::host::Host;
 use crate::profile::Profile;
-use crate::socket::bind_udp;
+use crate::socket::{allow_fragmentation, bind_udp, is_segmentation_err};
 
 pub const MAX_DATAGRAM_SIZE: usize = 2048;
 const MAX_COALESCED_SIZE: usize = 65535;
@@ -37,6 +38,7 @@ pub struct WgSocket {
     io: UdpSocket,
     state: UdpSocketState,
     is_ipv6: bool,
+    is_stalled: AtomicBool,
 }
 
 // RecvBuffer holds the datagrams of a single receive operation.
@@ -67,7 +69,7 @@ impl WgSocket {
         let is_ipv6 = sock.local_addr().map_err(map_err)?.is_ipv6();
         let state = UdpSocketState::new((&sock).into()).map_err(map_err)?;
 
-        if let Err(err) = allow_fragmentation(sock.as_raw_fd(), is_ipv6) {
+        if let Err(err) = allow_fragmentation(&sock) {
             debug!("Could not allow the fragmentation of the WireGuard datagrams: {err}");
         }
 
@@ -75,6 +77,7 @@ impl WgSocket {
             io: UdpSocket::from_std(sock).map_err(map_err)?,
             state,
             is_ipv6,
+            is_stalled: AtomicBool::new(false),
         })
     }
 
@@ -107,12 +110,11 @@ impl WgSocket {
     pub fn try_recv(&self, buf: &mut RecvBuffer) -> io::Result<bool> {
         buf.len = 0;
 
-        let mut iovs: Vec<IoSliceMut<'_>> =
-            buf.bufs.iter_mut().map(|b| IoSliceMut::new(b)).collect();
+        let mut iovs = [const { MaybeUninit::uninit() }; quinn_udp::BATCH_SIZE];
+        let iovs = init_iovs(&mut iovs, &mut buf.bufs);
 
         match self.io.try_io(Interest::READABLE, || {
-            self.state
-                .recv((&self.io).into(), &mut iovs, &mut buf.metas)
+            self.state.recv((&self.io).into(), iovs, &mut buf.metas)
         }) {
             Ok(n) => {
                 buf.len = n;
@@ -144,8 +146,15 @@ impl WgSocket {
         };
 
         match try_send() {
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-            ret => return ret,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                if self.is_stalled.load(Ordering::Relaxed) {
+                    return Err(err);
+                }
+            }
+            ret => {
+                self.is_stalled.store(false, Ordering::Relaxed);
+                return ret;
+            }
         }
 
         tokio::time::timeout(SEND_TIMEOUT, async {
@@ -158,7 +167,10 @@ impl WgSocket {
             }
         })
         .await
-        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+        .unwrap_or_else(|_| {
+            self.is_stalled.store(true, Ordering::Relaxed);
+            Err(io::ErrorKind::TimedOut.into())
+        })
     }
 
     fn get_destination(&self, dst: SocketAddr) -> io::Result<SocketAddr> {
@@ -198,13 +210,7 @@ impl WgSocket {
             .do_send(dst, &batch.buf, Some(batch.segment_size))
             .await
         {
-            // The datagrams that exceed the MTU of the network can only be
-            // fragmented if they are sent separately.
-            Err(err)
-                if matches!(
-                    err.raw_os_error(),
-                    Some(libc::EIO | libc::EINVAL | libc::EMSGSIZE)
-                ) => {}
+            Err(err) if is_segmentation_err(&err) => {}
             ret => return ret,
         }
 
@@ -218,6 +224,18 @@ impl WgSocket {
     fn get_max_segments(&self) -> usize {
         self.state.max_gso_segments()
     }
+}
+
+fn init_iovs<'a, 'b>(
+    iovs: &'a mut [MaybeUninit<IoSliceMut<'b>>],
+    bufs: &'b mut [Vec<u8>],
+) -> &'a mut [IoSliceMut<'b>] {
+    let n = iovs.len().min(bufs.len());
+    for (iov, buf) in iovs.iter_mut().zip(bufs) {
+        iov.write(IoSliceMut::new(buf));
+    }
+
+    unsafe { iovs[..n].assume_init_mut() }
 }
 
 impl RecvBuffer {
@@ -278,72 +296,6 @@ impl SendBatch {
 
         true
     }
-}
-
-// allow_fragmentation reverts the path MTU discovery options that are set by
-// quinn-udp since WireGuard does not discover the path MTU.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn allow_fragmentation(fd: i32, is_ipv6: bool) -> io::Result<()> {
-    set_sockopt(
-        fd,
-        libc::IPPROTO_IP,
-        libc::IP_MTU_DISCOVER,
-        libc::IP_PMTUDISC_WANT,
-    )?;
-
-    if is_ipv6 {
-        set_sockopt(
-            fd,
-            libc::IPPROTO_IPV6,
-            libc::IPV6_MTU_DISCOVER,
-            libc::IPV6_PMTUDISC_WANT,
-        )?;
-        set_sockopt(fd, libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG, 0)?;
-    }
-
-    Ok(())
-}
-
-#[cfg(any(target_os = "ios", target_os = "macos"))]
-fn allow_fragmentation(fd: i32, is_ipv6: bool) -> io::Result<()> {
-    if is_ipv6 {
-        return set_sockopt(fd, libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG, 0);
-    }
-
-    set_sockopt(fd, libc::IPPROTO_IP, libc::IP_DONTFRAG, 0)
-}
-
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "ios",
-    target_os = "macos"
-)))]
-fn allow_fragmentation(_fd: i32, _is_ipv6: bool) -> io::Result<()> {
-    Ok(())
-}
-
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "ios",
-    target_os = "macos"
-))]
-fn set_sockopt(fd: i32, level: i32, name: i32, val: i32) -> io::Result<()> {
-    let ret = unsafe {
-        libc::setsockopt(
-            fd,
-            level,
-            name,
-            &val as *const i32 as *const libc::c_void,
-            std::mem::size_of::<i32>() as libc::socklen_t,
-        )
-    };
-    if ret != 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]

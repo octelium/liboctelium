@@ -15,46 +15,16 @@
 use std::ffi::CStr;
 #[cfg(target_os = "macos")]
 use std::io;
-use std::net::IpAddr;
 use std::os::fd::RawFd;
 #[cfg(target_os = "macos")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-use tracing::debug;
-
+#[cfg(target_os = "macos")]
 use crate::errors::{Error, Result};
 
+#[cfg(target_os = "macos")]
 const UTUN_CONTROL_NAME: &[u8] = b"com.apple.net.utun_control";
 const UTUN_OPT_IFNAME: libc::c_int = 2;
-
-const MAX_UTUN_FD: RawFd = 4096;
-
-// find_utun_fd finds the file descriptor of the utun interface that is
-// created by NEPacketTunnelProvider within the current process. The process
-// can have multiple utun interfaces (e.g. a stale one while the tunnel is
-// being restarted) in which case the one that owns any of the addresses is
-// used.
-pub fn find_utun_fd(addresses: &[IpAddr]) -> Result<RawFd> {
-    let fds = get_utun_fds();
-
-    match fds.as_slice() {
-        [] => Err(Error::platform(
-            "The TUN file descriptor is not set and there is no utun interface",
-        )),
-        [(fd, _)] => Ok(*fd),
-        _ => {
-            let names = get_interfaces(addresses);
-            debug!("Found multiple utun interfaces: {fds:?}. Matching: {names:?}");
-
-            fds.iter()
-                .find(|(_, name)| names.contains(name))
-                .map(|(fd, _)| *fd)
-                .ok_or_else(|| {
-                    Error::platform("Could not find the utun interface of the tunnel addresses")
-                })
-        }
-    }
-}
 
 // is_utun returns whether the file descriptor is a utun interface as opposed to
 // another datagram socket that carries the IP packets as they are.
@@ -110,37 +80,11 @@ pub fn create_utun(unit: Option<u32>) -> Result<(OwnedFd, String)> {
     Ok((fd, name))
 }
 
+#[cfg(target_os = "macos")]
 fn get_utun_ctl_info() -> libc::ctl_info {
     let mut ret: libc::ctl_info = unsafe { std::mem::zeroed() };
     for (i, c) in UTUN_CONTROL_NAME.iter().enumerate() {
         ret.ctl_name[i] = *c as libc::c_char;
-    }
-
-    ret
-}
-
-fn get_utun_fds() -> Vec<(RawFd, String)> {
-    let mut ret = Vec::new();
-
-    let mut ctl_info = get_utun_ctl_info();
-
-    let max_fd = unsafe { libc::getdtablesize() }.clamp(0, MAX_UTUN_FD);
-
-    for fd in 0..max_fd {
-        let Some(id) = get_ctl_id(fd) else {
-            continue;
-        };
-
-        if ctl_info.ctl_id == 0 {
-            let res = unsafe { libc::ioctl(fd, libc::CTLIOCGINFO, &mut ctl_info) };
-            if res != 0 {
-                continue;
-            }
-        }
-
-        if id == ctl_info.ctl_id {
-            ret.push((fd, get_utun_name(fd)));
-        }
     }
 
     ret
@@ -186,48 +130,6 @@ fn get_utun_name(fd: RawFd) -> String {
     CStr::from_bytes_until_nul(&buf)
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default()
-}
-
-fn get_interfaces(addresses: &[IpAddr]) -> Vec<String> {
-    let mut ret = Vec::new();
-
-    let mut lst: *mut libc::ifaddrs = std::ptr::null_mut();
-    if unsafe { libc::getifaddrs(&mut lst) } != 0 {
-        return ret;
-    }
-
-    let mut cur = lst;
-    while let Some(ifa) = unsafe { cur.as_ref() } {
-        cur = ifa.ifa_next;
-
-        let Some(addr) = (unsafe { ifa.ifa_addr.as_ref() }) else {
-            continue;
-        };
-
-        let ip = match addr.sa_family as libc::c_int {
-            libc::AF_INET => {
-                let addr = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
-                IpAddr::from(addr.sin_addr.s_addr.to_ne_bytes())
-            }
-            libc::AF_INET6 => {
-                let addr = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
-                IpAddr::from(addr.sin6_addr.s6_addr)
-            }
-            _ => continue,
-        };
-
-        if addresses.contains(&ip) {
-            ret.push(
-                unsafe { CStr::from_ptr(ifa.ifa_name) }
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-        }
-    }
-
-    unsafe { libc::freeifaddrs(lst) };
-
-    ret
 }
 
 #[cfg(test)]

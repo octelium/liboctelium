@@ -14,11 +14,16 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsRawFd;
+use std::time::Duration;
 
+use tokio::time::Instant;
 use tracing::debug;
 
 use crate::host::Host;
 use crate::socket::{get_domain, new_udp_socket};
+
+// The timeout of synthesizing the addresses of all the endpoints combined.
+const SYNTHESIS_TIMEOUT: Duration = Duration::from_secs(3);
 
 // Endpoints are ordered by their usability. The first ones are routable by the
 // underlying network.
@@ -44,6 +49,7 @@ impl Endpoints {
 pub struct Resolver<'a> {
     host: &'a Host,
     can_synthesize: bool,
+    synthesis_deadline: Option<Instant>,
 }
 
 impl<'a> Resolver<'a> {
@@ -51,6 +57,7 @@ impl<'a> Resolver<'a> {
         Resolver {
             host,
             can_synthesize: true,
+            synthesis_deadline: None,
         }
     }
 
@@ -64,7 +71,15 @@ impl<'a> Resolver<'a> {
                 break;
             }
 
-            match synthesize(addr).await {
+            let deadline = *self
+                .synthesis_deadline
+                .get_or_insert_with(|| Instant::now() + SYNTHESIS_TIMEOUT);
+
+            match tokio::time::timeout_at(deadline, synthesize(addr))
+                .await
+                .ok()
+                .flatten()
+            {
                 Some(addrs) => {
                     for addr in addrs {
                         push_unique(&mut ret, addr);
@@ -152,20 +167,14 @@ fn is_source_usable(src: &IpAddr, dst: &IpAddr) -> bool {
 // cannot be queried.
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 async fn synthesize(endpoint: &SocketAddr) -> Option<Vec<SocketAddr>> {
-    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-
     let endpoint = *endpoint;
     if endpoint.is_ipv6() {
         return Some(Vec::new());
     }
 
-    tokio::time::timeout(
-        TIMEOUT,
-        tokio::task::spawn_blocking(move || get_synthesized_addrs(&endpoint)),
-    )
-    .await
-    .ok()?
-    .ok()
+    tokio::task::spawn_blocking(move || get_synthesized_addrs(&endpoint))
+        .await
+        .ok()
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "macos")))]

@@ -14,11 +14,13 @@
 
 use std::ffi::CStr;
 use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::process::Command;
 use std::time::Duration;
 
 use ipnetwork::IpNetwork;
+use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use super::command::run_command;
@@ -29,6 +31,9 @@ use crate::errors::{Error, Result};
 
 const DEV_TUN_PATH: &CStr = c"/dev/net/tun";
 
+const ROUTE_PATH: &str = "/proc/net/route";
+const IPV6_ROUTE_PATH: &str = "/proc/net/ipv6_route";
+
 const RESOLVECTL_ROUTING_DOMAIN_ALL: &str = "~.";
 const RESOLVECTL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -36,6 +41,7 @@ pub struct OSInterface {
     name: String,
     index: u32,
     nl: Netlink,
+    cancel: CancellationToken,
 }
 
 impl OSInterface {
@@ -49,7 +55,7 @@ impl OSInterface {
         Ok(())
     }
 
-    pub fn create(name: &str) -> Result<(OwnedFd, OSInterface)> {
+    pub fn create(name: &str, cancel: CancellationToken) -> Result<(OwnedFd, OSInterface)> {
         let (fd, name) = create_tun(name)?;
 
         let ret = OSInterface {
@@ -57,18 +63,20 @@ impl OSInterface {
             name,
             nl: Netlink::new()
                 .map_err(|e| Error::platform(format!("Could not open netlink: {e}")))?,
+            cancel,
         };
 
         Ok((fd, ret))
     }
 
-    fn run_resolvectl(&self, cmd: &str, args: &[String]) -> Result<()> {
+    fn run_resolvectl(&self, cmd: &str, args: &[String], cancel: &CancellationToken) -> Result<()> {
         run_command(
             Command::new("resolvectl")
                 .arg(cmd)
                 .arg(&self.name)
                 .args(args),
             RESOLVECTL_TIMEOUT,
+            cancel,
         )?;
 
         Ok(())
@@ -98,9 +106,24 @@ impl Interface for OSInterface {
     }
 
     fn add_route(&mut self, route: &IpNetwork) -> Result<()> {
-        self.nl
-            .add_route(self.index, route)
-            .map_err(|e| Error::platform(format!("Could not set route: {route}: {e}")))
+        let get_err = |e: &dyn std::fmt::Display| {
+            Error::platform(format!("Could not set route: {route}: {e}"))
+        };
+
+        match self.nl.add_route(self.index, route) {
+            Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
+            ret => return ret.map_err(|e| get_err(&e)),
+        }
+
+        let devices = get_route_devices(route);
+        if devices.is_empty() || devices.contains(&self.name) {
+            return Ok(());
+        }
+
+        Err(get_err(&format!(
+            "It already belongs to the device: {}",
+            devices.join(", ")
+        )))
     }
 
     fn delete_route(&mut self, route: &IpNetwork) -> Result<()> {
@@ -115,11 +138,13 @@ impl Interface for OSInterface {
             domains.push(RESOLVECTL_ROUTING_DOMAIN_ALL.to_string());
         }
 
-        self.run_resolvectl("dns", &servers)?;
-        self.run_resolvectl("domain", &domains)?;
+        self.run_resolvectl("dns", &servers, &self.cancel)?;
+        self.run_resolvectl("domain", &domains, &self.cancel)?;
 
         let default_route = if dns.match_all_domains { "yes" } else { "no" };
-        if let Err(err) = self.run_resolvectl("default-route", &[default_route.to_string()]) {
+        if let Err(err) =
+            self.run_resolvectl("default-route", &[default_route.to_string()], &self.cancel)
+        {
             debug!("Could not set the resolvectl default-route: {err}");
         }
 
@@ -127,10 +152,54 @@ impl Interface for OSInterface {
     }
 
     fn unset_dns(&mut self) {
-        if let Err(err) = self.run_resolvectl("revert", &[]) {
+        if let Err(err) = self.run_resolvectl("revert", &[], &CancellationToken::new()) {
             debug!("Could not revert the systemd-resolved config: {err}");
         }
     }
+}
+
+// get_route_devices returns the names of the interfaces that have the route.
+fn get_route_devices(route: &IpNetwork) -> Vec<String> {
+    let path = match route {
+        IpNetwork::V4(_) => ROUTE_PATH,
+        IpNetwork::V6(_) => IPV6_ROUTE_PATH,
+    };
+
+    std::fs::read_to_string(path)
+        .map(|s| parse_route_devices(&s, route))
+        .unwrap_or_default()
+}
+
+fn parse_route_devices(arg: &str, route: &IpNetwork) -> Vec<String> {
+    arg.lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+
+            let (is_equal, name) = match route {
+                IpNetwork::V4(route) => {
+                    let get_ip = |idx: usize| {
+                        u32::from_str_radix(fields.get(idx)?, 16)
+                            .ok()
+                            .map(|ip| Ipv4Addr::from(ip.to_ne_bytes()))
+                    };
+                    (
+                        get_ip(1)? == route.network() && get_ip(7)? == route.mask(),
+                        fields.first()?,
+                    )
+                }
+                IpNetwork::V6(route) => {
+                    let ip = u128::from_str_radix(fields.first()?, 16).ok()?;
+                    let prefix_len = u8::from_str_radix(fields.get(1)?, 16).ok()?;
+                    (
+                        Ipv6Addr::from(ip) == route.network() && prefix_len == route.prefix(),
+                        fields.last()?,
+                    )
+                }
+            };
+
+            is_equal.then(|| name.to_string())
+        })
+        .collect()
 }
 
 fn ignore_not_found(res: io::Result<()>) -> io::Result<()> {
@@ -193,4 +262,47 @@ fn get_index(name: &str) -> Result<u32> {
     }
 
     Ok(ret)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_route_devices() {
+        let get_hex = |s: &str| {
+            let ip: Ipv4Addr = s.parse().unwrap();
+            format!("{:08X}", u32::from_ne_bytes(ip.octets()))
+        };
+        let v4 = [
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT",
+            &format!(
+                "eth0\t{}\t00000000\t0001\t0\t0\t0\t{}\t0\t0\t0",
+                get_hex("10.1.0.0"),
+                get_hex("255.255.0.0")
+            ),
+            &format!(
+                "eth1\t{}\t00000000\t0001\t0\t0\t0\t{}\t0\t0\t0",
+                get_hex("10.1.0.0"),
+                get_hex("255.255.255.0")
+            ),
+        ]
+        .join("\n");
+        let v6 = "fdee0000000000000000000000000000 40 00000000000000000000000000000000 00 \
+                  00000000000000000000000000000000 00000400 00000001 00000000 00000001     eth2";
+
+        for (arg, route, ret) in [
+            (v4.as_str(), "10.1.0.0/16", vec!["eth0"]),
+            (&v4, "10.1.0.0/24", vec!["eth1"]),
+            (&v4, "10.2.0.0/16", vec![]),
+            (v6, "fdee::/64", vec!["eth2"]),
+            (v6, "fdee::/48", vec![]),
+        ] {
+            assert_eq!(
+                parse_route_devices(arg, &route.parse().unwrap()),
+                ret,
+                "{route}"
+            );
+        }
+    }
 }

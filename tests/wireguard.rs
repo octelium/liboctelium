@@ -225,10 +225,12 @@ fn test_wireguard_preshared_key() {
 
     // The Gateway does not use the preshared key according to its info.
     let pkt = get_ipv4_udp_packet([10, 200, 0, 2], [10, 100, 1, 1], b"no psk");
-    t.host.wait_state(OCTELIUM_STATE_CONNECTED, TIMEOUT);
+    t.host.wait_revision(1, TIMEOUT);
     t.tun.send(&pkt);
     assert!(!rt.block_on(wait_gw_recv(&mut gw, &pkt, Duration::from_millis(500))));
-    assert_eq!(get_stats(t.guard.id()).connected_gateways, 0);
+    let st = get_stats(t.guard.id());
+    assert_eq!(st.connected_gateways, 0);
+    assert_eq!(st.state, OCTELIUM_STATE_CONNECTING);
 
     spec.gateways[0].use_preshared_key = true;
     assert_eq!(spec.apply(t.guard.id()), OCTELIUM_OK);
@@ -292,8 +294,8 @@ fn test_wireguard_unreachable() {
 
     let ev = t
         .host
-        .wait_state(OCTELIUM_STATE_RECONNECTING, Duration::from_secs(25));
-    assert_eq!(ev.error, OCTELIUM_ERR_TRANSPORT, "{ev:?}");
+        .wait_error(OCTELIUM_ERR_TRANSPORT, Duration::from_secs(25));
+    assert_eq!(ev.state, OCTELIUM_STATE_CONNECTING, "{ev:?}");
 
     let mut gw = rt.block_on(new_gateway_with_opts([2u8; 32], client_secret, None, port));
 
@@ -328,11 +330,11 @@ fn test_wireguard_source() {
     assert_eq!(spec.apply(t.guard.id()), OCTELIUM_OK);
     check_exchange(&rt, &t.tun, &mut gw1, [10, 100, 1, 1], b"hello");
 
-    let dropped = get_stats(t.guard.id()).dropped_packets;
+    let dropped = get_stats(t.guard.id()).rx_dropped_packets;
     let pkt = get_ipv4_udp_packet([10, 100, 2, 1], [10, 200, 0, 2], b"spoofed");
     gw1.in_tx.send(pkt.clone()).unwrap();
     assert!(!t.tun.wait_recv(&pkt, Duration::from_millis(500)));
-    assert!(get_stats(t.guard.id()).dropped_packets > dropped);
+    assert!(get_stats(t.guard.id()).rx_dropped_packets > dropped);
 }
 
 // test_wireguard_tun_failure checks that the network interface is applied
@@ -381,24 +383,27 @@ fn test_wireguard_apply_failure() {
         vec![get_gateway_spec("gw-1", &gw1, &["10.100.1.0/24"])],
     );
     spec.key = Some(client_secret);
-    assert_eq!(spec.apply(t.guard.id()), OCTELIUM_OK);
+    let applied = spec.apply_revision(t.guard.id());
+    t.host.wait_revision(applied, TIMEOUT);
     check_exchange(&rt, &t.tun, &mut gw1, [10, 100, 1, 1], b"hello");
 
     t.host
         .network_result
         .store(OCTELIUM_ERR_PLATFORM, Ordering::SeqCst);
     spec.mtu = 1300;
-    assert_eq!(spec.apply(t.guard.id()), OCTELIUM_OK);
-    t.host.wait_error(OCTELIUM_ERR_PLATFORM, TIMEOUT);
+    assert!(spec.apply_revision(t.guard.id()) > applied);
+    let ev = t.host.wait_error(OCTELIUM_ERR_PLATFORM, TIMEOUT);
+    assert_eq!(ev.revision, applied);
     check_exchange(&rt, &t.tun, &mut gw1, [10, 100, 1, 1], b"after failure");
 
     t.host.network_result.store(OCTELIUM_OK, Ordering::SeqCst);
     let n = t.host.network_configs.lock().unwrap().len();
     spec.mtu = 1280;
-    assert_eq!(spec.apply(t.guard.id()), OCTELIUM_OK);
+    let applied = spec.apply_revision(t.guard.id());
     let cfgs = t.host.wait_network_configs(n + 1, TIMEOUT);
     assert_eq!(cfgs[n].mtu, 1280);
-    t.host.wait_error(OCTELIUM_OK, TIMEOUT);
+    let ev = t.host.wait_revision(applied, TIMEOUT);
+    assert_eq!(ev.error, OCTELIUM_OK, "{ev:?}");
 
     t.host
         .network_result
@@ -409,6 +414,7 @@ fn test_wireguard_apply_failure() {
     assert_eq!(spec.apply(t.guard.id()), OCTELIUM_OK);
     let ev = t.host.wait_error(OCTELIUM_ERR_PLATFORM, TIMEOUT);
     assert_eq!(ev.state, OCTELIUM_STATE_RECONNECTING, "{ev:?}");
+    assert_eq!(ev.revision, applied);
 
     let pkt = get_ipv4_udp_packet([10, 200, 0, 2], [10, 100, 1, 1], b"dropped");
     t.tun.send(&pkt);
@@ -421,6 +427,125 @@ fn test_wireguard_apply_failure() {
     assert_eq!(spec.apply(t.guard.id()), OCTELIUM_OK);
     t.host.wait_state(OCTELIUM_STATE_CONNECTED, TIMEOUT);
     check_exchange(&rt, &tun2, &mut gw2, [10, 100, 1, 1], b"gw-2");
+}
+
+// test_wireguard_no_gateway checks that the tunnel is only connected once there
+// is a Gateway that can be used.
+#[test]
+fn test_wireguard_no_gateway() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let client_secret = [1u8; 32];
+    let gw = rt.block_on(new_gateway([2u8; 32], client_secret));
+
+    let t = new_test_tunnel();
+    let mut spec = get_config_spec(OCTELIUM_TUNNEL_MODE_WIREGUARD, Vec::new());
+    spec.key = Some(client_secret);
+    let revision = spec.apply_revision(t.guard.id());
+    let ev = t.host.wait_revision(revision, TIMEOUT);
+    assert_eq!(ev.state, OCTELIUM_STATE_CONNECTING, "{ev:?}");
+    assert_eq!(ev.error, OCTELIUM_ERR_TRANSPORT, "{ev:?}");
+
+    spec.gateways
+        .push(get_gateway_spec("gw-1", &gw, &["10.100.1.0/24"]));
+    let revision = spec.apply_revision(t.guard.id());
+    t.host.wait_state(OCTELIUM_STATE_CONNECTED, TIMEOUT);
+    let ev = t.host.wait_revision(revision, TIMEOUT);
+    assert_eq!(ev.error, OCTELIUM_OK, "{ev:?}");
+
+    spec.gateways.clear();
+    assert_eq!(spec.apply(t.guard.id()), OCTELIUM_OK);
+    let ev = t.host.wait_error(OCTELIUM_ERR_TRANSPORT, TIMEOUT);
+    assert_eq!(ev.state, OCTELIUM_STATE_RECONNECTING, "{ev:?}");
+}
+
+// test_wireguard_no_keepalive checks that a Gateway that is only contacted once
+// there is traffic is considered reachable.
+#[test]
+fn test_wireguard_no_keepalive() {
+    let t = new_test_tunnel();
+    let mut spec = get_config_spec(
+        OCTELIUM_TUNNEL_MODE_WIREGUARD,
+        vec![GatewaySpec {
+            id: "gw-1".to_string(),
+            hostname: String::new(),
+            addresses: vec!["127.0.0.1".to_string()],
+            cidrs: vec!["10.100.1.0/24".to_string()],
+            wireguard: Some((get_public_key([2u8; 32]), free_port() as i32)),
+            use_preshared_key: false,
+            quicv0: None,
+        }],
+    );
+    spec.keepalive_seconds = -1;
+    assert_eq!(spec.apply(t.guard.id()), OCTELIUM_OK);
+    t.host.wait_state(OCTELIUM_STATE_CONNECTED, TIMEOUT);
+    assert_eq!(get_stats(t.guard.id()).connected_gateways, 0);
+
+    t.tun.send(&get_ipv4_udp_packet(
+        [10, 200, 0, 2],
+        [10, 100, 1, 1],
+        b"dropped",
+    ));
+    let ev = t
+        .host
+        .wait_error(OCTELIUM_ERR_TRANSPORT, Duration::from_secs(25));
+    assert_eq!(ev.state, OCTELIUM_STATE_RECONNECTING, "{ev:?}");
+}
+
+// test_wireguard_flow checks that the packets are exchanged with the host
+// without any file descriptor.
+#[test]
+fn test_wireguard_flow() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let client_secret = [1u8; 32];
+    let mut gw = rt.block_on(new_gateway([2u8; 32], client_secret));
+
+    let host = TestHost::new();
+    let tun = TunPair::new();
+    let guard = host.new_flow_tunnel(&tun, &host.get_opts());
+
+    let mut spec = get_config_spec(
+        OCTELIUM_TUNNEL_MODE_WIREGUARD,
+        vec![get_gateway_spec("gw-1", &gw, &["10.100.1.0/24"])],
+    );
+    spec.key = Some(client_secret);
+    assert_eq!(spec.apply(guard.id()), OCTELIUM_OK, "{}", get_last_error());
+    check_exchange(&rt, &tun, &mut gw, [10, 100, 1, 1], b"hello");
+
+    let pkts: Vec<Vec<u8>> = (0..100u8)
+        .map(|i| get_ipv4_udp_packet([10, 200, 0, 2], [10, 100, 1, 1], &[i; 1000]))
+        .collect();
+    for pkt in &pkts {
+        tun.send(pkt);
+        assert!(rt.block_on(wait_gw_recv(&mut gw, pkt, TIMEOUT)));
+    }
+
+    for i in 0..100u8 {
+        let pkt = get_ipv4_udp_packet([10, 100, 1, 1], [10, 200, 0, 2], &[i; 1000]);
+        gw.in_tx.send(pkt.clone()).unwrap();
+        assert!(tun.wait_recv(&pkt, TIMEOUT));
+    }
+
+    spec.dns_mode = OCTELIUM_DNS_MODE_FULL;
+    let revision = spec.apply_revision(guard.id());
+    host.wait_revision(revision, TIMEOUT);
+    assert_eq!(host.network_configs.lock().unwrap().len(), 2);
+    check_exchange(&rt, &tun, &mut gw, [10, 100, 1, 1], b"new config");
+
+    let st = get_stats(guard.id());
+    assert!(st.tx_packets >= 102 && st.rx_packets >= 102, "{st:?}");
+
+    drop(guard);
+
+    let calls = host.flow_calls.load(Ordering::SeqCst);
+    gw.in_tx
+        .send(get_ipv4_udp_packet(
+            [10, 100, 1, 1],
+            [10, 200, 0, 2],
+            b"freed",
+        ))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(host.flow_calls.load(Ordering::SeqCst), calls);
 }
 
 #[test]
@@ -457,11 +582,11 @@ fn test_wireguard_queued_packets() {
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    let dropped = get_stats(t.guard.id()).dropped_packets;
+    let dropped = get_stats(t.guard.id()).tx_dropped_packets;
     spec.gateways[0].cidrs.remove(0);
     spec.gateways[1].cidrs.push("10.100.1.0/24".to_string());
     assert_eq!(spec.apply(t.guard.id()), OCTELIUM_OK);
-    while get_stats(t.guard.id()).dropped_packets == dropped {
+    while get_stats(t.guard.id()).tx_dropped_packets == dropped {
         assert!(std::time::Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(5));
     }

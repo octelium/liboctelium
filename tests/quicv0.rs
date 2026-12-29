@@ -358,6 +358,176 @@ fn test_quicv0() {
     gw2.endpoint.close(0u32.into(), b"");
 }
 
+// test_quicv0_flow checks that the packets are exchanged with the host without
+// any file descriptor.
+#[test]
+fn test_quicv0_flow() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut gw = new_gateway(&rt);
+
+    let host = TestHost::new();
+    *host.access_token.lock().unwrap() = ACCESS_TOKEN.to_string();
+    let tun = TunPair::new();
+    let guard = host.new_flow_tunnel(
+        &tun,
+        &octelium_tunnel_opts_t {
+            insecure_tls: 1,
+            ..host.get_opts()
+        },
+    );
+
+    let mut spec = get_config_spec(
+        OCTELIUM_TUNNEL_MODE_QUICV0,
+        vec![get_gateway_spec("gw-1", &gw, &["10.100.1.0/24"])],
+    );
+    let revision = spec.apply_revision(guard.id());
+    let ev = host.wait_revision(revision, TIMEOUT);
+    assert_ne!(ev.state, OCTELIUM_STATE_IDLE, "{ev:?}");
+    host.wait_state(OCTELIUM_STATE_CONNECTED, TIMEOUT);
+    check_exchange(&rt, &tun, &mut gw, [10, 100, 1, 1], b"hello");
+
+    let conn = gw.conn.lock().unwrap().clone().unwrap();
+    let pkts: Vec<Vec<u8>> = (0..100u8)
+        .map(|i| get_ipv4_udp_packet([10, 100, 1, 1], [10, 200, 0, 2], &[i; 1000]))
+        .collect();
+    for pkt in &pkts {
+        conn.send_datagram(pkt.clone().into()).unwrap();
+    }
+    for pkt in &pkts {
+        assert!(tun.wait_recv(pkt, TIMEOUT));
+    }
+
+    // The packets are not read while there is no network.
+    assert_eq!(set_network_state(guard.id(), false, ""), OCTELIUM_OK);
+    host.wait_state(OCTELIUM_STATE_RECONNECTING, TIMEOUT);
+
+    let pkt = get_ipv4_udp_packet([10, 200, 0, 2], [10, 100, 1, 1], b"no network");
+    tun.send(&pkt);
+    let is_received = rt.block_on(async {
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while let Some(got) = gw.pkt_rx.recv().await {
+                if got == pkt {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false)
+    });
+    assert!(!is_received);
+
+    assert_eq!(set_network_state(guard.id(), true, ""), OCTELIUM_OK);
+    host.wait_state(OCTELIUM_STATE_CONNECTED, TIMEOUT);
+    check_exchange(&rt, &tun, &mut gw, [10, 100, 1, 1], b"network");
+
+    assert_eq!(set_network_state(guard.id(), false, ""), OCTELIUM_OK);
+    host.wait_state(OCTELIUM_STATE_RECONNECTING, TIMEOUT);
+
+    spec.gateways.clear();
+    let revision = spec.apply_revision(guard.id());
+    let ev = host.wait_revision(revision, TIMEOUT);
+    assert_eq!(ev.state, OCTELIUM_STATE_RECONNECTING, "{ev:?}");
+    assert_eq!(ev.error, OCTELIUM_ERR_TRANSPORT, "{ev:?}");
+}
+
+// test_quicv0_fragmentation checks that the largest packets are sent over a
+// network whose MTU is lower than that of the datagrams.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires CAP_NET_ADMIN within a dedicated network namespace"]
+fn test_quicv0_fragmentation() {
+    let out = std::process::Command::new("ip")
+        .args(["link", "set", "lo", "mtu", "1280", "up"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut gw = new_gateway(&rt);
+
+    let host = TestHost::new();
+    *host.access_token.lock().unwrap() = ACCESS_TOKEN.to_string();
+    let tun = TunPair::new();
+    host.tun_fd.store(tun.fd(), Ordering::SeqCst);
+    let guard = host.new_insecure_tunnel();
+
+    let spec = get_config_spec(
+        OCTELIUM_TUNNEL_MODE_QUICV0,
+        vec![get_gateway_spec("gw-1", &gw, &["10.100.1.0/24"])],
+    );
+    assert_eq!(spec.apply(guard.id()), OCTELIUM_OK, "{}", get_last_error());
+    host.wait_state(OCTELIUM_STATE_CONNECTED, TIMEOUT);
+
+    for round in 0..8u8 {
+        let pkts: Vec<Vec<u8>> = (0..16u8)
+            .map(|i| get_ipv4_udp_packet([10, 200, 0, 2], [10, 100, 1, 1], &[round * 16 + i; 1252]))
+            .collect();
+        for pkt in &pkts {
+            tun.send(pkt);
+        }
+
+        let received = rt.block_on(async {
+            tokio::time::timeout(TIMEOUT, async {
+                let mut ret = Vec::new();
+                while ret.len() < pkts.len() {
+                    ret.push(gw.pkt_rx.recv().await.unwrap());
+                }
+                ret
+            })
+            .await
+        });
+        assert_eq!(received.unwrap(), pkts, "{round}");
+    }
+}
+
+// test_quicv0_mtu checks that a Gateway that cannot receive the packets of the
+// largest size is reported.
+#[test]
+fn test_quicv0_mtu() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let gw = new_gateway(&rt);
+
+    let mut endpoint_cfg = quinn::EndpointConfig::default();
+    endpoint_cfg.max_udp_payload_size(1200).unwrap();
+    let cert = rcgen::generate_simple_self_signed(vec![HOSTNAME.to_string()]).unwrap();
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    let endpoint = {
+        let _guard = rt.enter();
+        quinn::Endpoint::new(
+            endpoint_cfg,
+            Some(get_server_config(&cert)),
+            sock,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap()
+    };
+    rt.spawn(async move {
+        let mut conns = Vec::new();
+        while let Some(incoming) = endpoint.accept().await {
+            conns.push(incoming.await);
+        }
+    });
+
+    let host = TestHost::new();
+    let tun = TunPair::new();
+    host.tun_fd.store(tun.fd(), Ordering::SeqCst);
+    let guard = host.new_insecure_tunnel();
+
+    let spec = get_config_spec(
+        OCTELIUM_TUNNEL_MODE_QUICV0,
+        vec![GatewaySpec {
+            quicv0: Some(addr.port() as i32),
+            ..get_gateway_spec("gw-1", &gw, &["10.100.1.0/24"])
+        }],
+    );
+    assert_eq!(spec.apply(guard.id()), OCTELIUM_OK, "{}", get_last_error());
+    let ev = host.wait_error(OCTELIUM_ERR_TRANSPORT, TIMEOUT);
+    assert!(ev.message.contains("MTU: 1280"), "{ev:?}");
+    assert_eq!(ev.state, OCTELIUM_STATE_CONNECTING, "{ev:?}");
+}
+
 // test_quicv0_access_token checks that the Gateways that connect at the same
 // time share the same access token.
 #[test]

@@ -13,94 +13,149 @@
 // limitations under the License.
 
 use std::io::{self, Read};
-use std::process::{ChildStderr, Command, Stdio};
+use std::process::{Command, Stdio};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+use tokio_util::sync::CancellationToken;
 
 use crate::errors::{Error, Result};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
-const MAX_STDERR_LEN: u64 = 4096;
+const MAX_OUTPUT_LEN: u64 = 4096;
 
-// run_command returns the trimmed standard error of the command.
-pub fn run_command(cmd: &mut Command, timeout: Duration) -> Result<String> {
+#[derive(Debug, PartialEq, Eq)]
+pub struct Output {
+    pub stdout: String,
+    pub stderr: String,
+}
+
+// run_command returns the trimmed output of the command. The command is killed
+// once it is cancelled.
+pub fn run_command(
+    cmd: &mut Command,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<Output> {
     let name = cmd.get_program().to_string_lossy().into_owned();
+    let cancelled_err = || Error::platform(format!("{name} is cancelled"));
+
+    if cancel.is_cancelled() {
+        return Err(cancelled_err());
+    }
 
     let mut child = cmd
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| Error::platform(format!("Could not run {name}: {e}")))?;
 
-    let stderr = child
-        .stderr
-        .take()
-        .map(|itm| std::thread::spawn(move || read_stderr(itm)));
+    let stdout = child.stdout.take().map(spawn_read);
+    let stderr = child.stderr.take().map(spawn_read);
 
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL_INTERVAL),
+            Ok(None) if Instant::now() < deadline && !cancel.is_cancelled() => {
+                std::thread::sleep(POLL_INTERVAL)
+            }
             res => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(Error::platform(match res {
-                    Err(e) => format!("Could not wait for {name}: {e}"),
-                    _ => format!("Timed out waiting for {name}"),
-                }));
+                return Err(match res {
+                    Err(e) => Error::platform(format!("Could not wait for {name}: {e}")),
+                    _ if cancel.is_cancelled() => cancelled_err(),
+                    _ => Error::platform(format!("Timed out waiting for {name}")),
+                });
             }
         }
     };
 
-    let stderr = stderr.and_then(|itm| itm.join().ok()).unwrap_or_default();
-    let stderr = stderr.trim();
+    let get_output = |itm: Option<JoinHandle<String>>| {
+        itm.and_then(|itm| itm.join().ok())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    };
+
+    let ret = Output {
+        stdout: get_output(stdout),
+        stderr: get_output(stderr),
+    };
 
     if !status.success() {
-        return Err(Error::platform(format!("{name} failed: {stderr}")));
+        return Err(Error::platform(format!("{name} failed: {}", ret.stderr)));
     }
 
-    Ok(stderr.to_string())
+    Ok(ret)
 }
 
-fn read_stderr(mut arg: ChildStderr) -> String {
-    let mut ret = Vec::new();
-    let _ = arg.by_ref().take(MAX_STDERR_LEN).read_to_end(&mut ret);
-    let _ = io::copy(&mut arg, &mut io::sink());
+fn spawn_read(mut arg: impl Read + Send + 'static) -> JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut ret = Vec::new();
+        let _ = arg.by_ref().take(MAX_OUTPUT_LEN).read_to_end(&mut ret);
+        let _ = io::copy(&mut arg, &mut io::sink());
 
-    String::from_utf8_lossy(&ret).into_owned()
+        String::from_utf8_lossy(&ret).into_owned()
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn run(cmd: &str, timeout: Duration) -> Result<Output> {
+        run_command(
+            Command::new("sh").args(["-c", cmd]),
+            timeout,
+            &CancellationToken::new(),
+        )
+    }
+
     #[test]
     fn test_run_command() {
-        const TIMEOUT: Duration = Duration::from_secs(5);
+        let ret = run("echo output; echo warning >&2", TIMEOUT).unwrap();
+        assert_eq!(ret.stdout, "output");
+        assert_eq!(ret.stderr, "warning");
 
-        assert_eq!(run_command(&mut Command::new("true"), TIMEOUT).unwrap(), "");
-        assert!(run_command(&mut Command::new("octelium-invalid"), TIMEOUT).is_err());
-
-        let ret = run_command(Command::new("sh").args(["-c", "echo warning >&2"]), TIMEOUT);
-        assert_eq!(ret.unwrap(), "warning");
-
-        let err = run_command(
-            Command::new("sh").args(["-c", "echo invalid >&2; exit 1"]),
-            TIMEOUT,
-        )
-        .unwrap_err();
+        let err = run("echo invalid >&2; exit 1", TIMEOUT).unwrap_err();
         assert!(err.message().contains("invalid"), "{err}");
 
-        let ret = run_command(
-            Command::new("sh").args(["-c", "head -c 200000 /dev/zero | tr '\\0' a >&2"]),
-            TIMEOUT,
-        );
-        assert_eq!(ret.unwrap().len() as u64, MAX_STDERR_LEN);
+        let ret = run("head -c 200000 /dev/zero | tr '\\0' a >&2", TIMEOUT).unwrap();
+        assert_eq!(ret.stderr.len() as u64, MAX_OUTPUT_LEN);
 
         let start = Instant::now();
-        let err = run_command(Command::new("sleep").arg("30"), Duration::from_millis(50));
-        assert!(err.unwrap_err().message().contains("Timed out"));
+        let err = run("exec sleep 30", Duration::from_millis(50)).unwrap_err();
+        assert!(err.message().contains("Timed out"));
         assert!(start.elapsed() < TIMEOUT);
+
+        let ret = run_command(
+            &mut Command::new("octelium-invalid"),
+            TIMEOUT,
+            &CancellationToken::new(),
+        );
+        assert!(ret.is_err());
+    }
+
+    #[test]
+    fn test_run_command_cancel() {
+        let cancel = CancellationToken::new();
+        let start = Instant::now();
+
+        std::thread::scope(|s| {
+            let handle =
+                s.spawn(|| run_command(Command::new("sleep").arg("30"), TIMEOUT * 6, &cancel));
+            std::thread::sleep(Duration::from_millis(50));
+            cancel.cancel();
+
+            let err = handle.join().unwrap().unwrap_err();
+            assert!(err.message().contains("cancelled"), "{err}");
+        });
+        assert!(start.elapsed() < TIMEOUT);
+
+        assert!(run_command(&mut Command::new("true"), TIMEOUT, &cancel).is_err());
     }
 }

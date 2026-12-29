@@ -21,13 +21,11 @@
 mod common;
 
 use std::process::Command;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use common::wg::*;
 use common::*;
 use octelium::abi::*;
-use octelium::capi::*;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -62,15 +60,8 @@ fn test_native_linux() {
         ..host.get_opts()
     };
 
-    let mut tunnel = 0;
-    assert_eq!(
-        unsafe { octelium_tunnel_new(OCTELIUM_ABI_VERSION, &opts, &mut tunnel) },
-        OCTELIUM_OK,
-        "{}",
-        get_last_error()
-    );
-    host.tunnel.store(tunnel, Ordering::SeqCst);
-    let guard = TunnelGuard(tunnel);
+    let guard = host.new_tunnel_with_opts(&opts);
+    let tunnel = guard.id();
 
     let mut spec = get_native_config_spec(&gw, client_secret);
 
@@ -115,6 +106,24 @@ fn test_native_linux() {
 
     let routes = run(&["ip", "-6", "route", "show", "dev", DEVICE_NAME]);
     assert!(!routes.contains("fdee:100::/64"), "{routes}");
+
+    // The route of another interface is not used.
+    for (cidr, is_ipv6) in [("10.102.0.0/16", false), ("fdee:102::/64", true)] {
+        run(&["ip", "route", "add", cidr, "dev", "lo"]);
+        spec.cidr = if is_ipv6 {
+            (String::new(), cidr.to_string())
+        } else {
+            (cidr.to_string(), String::new())
+        };
+        let revision = spec.apply_revision(tunnel);
+        let ev = host.wait_error(OCTELIUM_ERR_PLATFORM, TIMEOUT);
+        assert!(ev.message.contains("belongs to the device: lo"), "{ev:?}");
+        assert!(ev.revision < revision);
+
+        run(&["ip", "route", "del", cidr, "dev", "lo"]);
+        let ev = host.wait_revision(revision, TIMEOUT);
+        assert_eq!(ev.error, OCTELIUM_OK, "{ev:?}");
+    }
 
     drop(guard);
 

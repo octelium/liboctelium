@@ -150,6 +150,19 @@ fn test_native_macos() {
         run(&["scutil", "--dns"]).contains(DNS_SERVER)
     });
 
+    // The route of another interface is not used.
+    let route = ["-inet", "10.102.0.0/16", "-interface", "lo0"];
+    run(&[&["route", "-n", "add"], &route[..]].concat());
+    spec.cidr = ("10.102.0.0/16".to_string(), String::new());
+    let revision = spec.apply_revision(tunnel);
+    let ev = host.wait_error(OCTELIUM_ERR_PLATFORM, TIMEOUT);
+    assert!(ev.message.contains("belongs to the device: lo0"), "{ev:?}");
+    assert!(ev.revision < revision);
+
+    run(&[&["route", "-n", "delete"], &route[..]].concat());
+    let ev = host.wait_revision(revision, TIMEOUT);
+    assert_eq!(ev.error, OCTELIUM_OK, "{ev:?}");
+
     drop(guard);
 
     wait("the DNS", || {

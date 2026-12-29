@@ -105,14 +105,11 @@ impl Netlink {
     }
 
     pub fn add_route(&mut self, index: u32, dst: &IpNetwork) -> io::Result<()> {
-        match self.request(
+        self.request(
             libc::RTM_NEWROUTE,
             (libc::NLM_F_CREATE | libc::NLM_F_EXCL) as u16,
             &get_route_body(index, dst),
-        ) {
-            Err(err) if err.raw_os_error() == Some(libc::EEXIST) => Ok(()),
-            res => res,
-        }
+        )
     }
 
     pub fn delete_route(&mut self, index: u32, dst: &IpNetwork) -> io::Result<()> {

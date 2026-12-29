@@ -24,7 +24,7 @@ use crate::abi::*;
 use crate::config::*;
 use crate::errors::{Error, Result};
 use crate::handles::Handles;
-use crate::host::{Callbacks, LogLevel, RawResponse, to_cstring};
+use crate::host::{Callbacks, FlowCallbacks, LogLevel, RawResponse, to_cstring};
 use crate::platform::{DEFAULT_DEVICE_NAME, PlatformMode};
 use crate::quicv0::{MAX_ACCESS_TOKEN_LEN, TLSOpts};
 use crate::tunnel::{Opts, Tunnel};
@@ -33,6 +33,7 @@ const MAX_STRING_LEN: usize = 4096;
 const MAX_ROOT_CERTS_LEN: usize = 1024 * 1024;
 const MAX_DEVICE_NAME_LEN: usize = 15;
 const KEY_LEN: usize = 32;
+const MAX_PACKETS: usize = 65536;
 
 static VERSION: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 
@@ -204,6 +205,26 @@ unsafe fn get_opts(opts: *const octelium_tunnel_opts_t) -> Result<(Callbacks, Op
         }
     };
 
+    let flow = match (opts.read_packets, opts.write_packets) {
+        (None, None) => None,
+        (Some(read_packets), Some(write_packets)) if platform == PlatformMode::Host => {
+            Some(FlowCallbacks {
+                read_packets,
+                write_packets,
+            })
+        }
+        (Some(_), Some(_)) => {
+            return Err(Error::invalid_argument(
+                "The read_packets and write_packets callbacks are only supported in the HOST platform mode",
+            ));
+        }
+        _ => {
+            return Err(Error::invalid_argument(
+                "The read_packets and write_packets callbacks must be set together",
+            ));
+        }
+    };
+
     let device_name = unsafe { get_str(opts.device_name, MAX_DEVICE_NAME_LEN, "device name")? };
     let device_name = validate_device_name(&device_name)?;
 
@@ -213,6 +234,7 @@ unsafe fn get_opts(opts: *const octelium_tunnel_opts_t) -> Result<(Callbacks, Op
             on_event,
             on_request,
             protect_socket: opts.protect_socket,
+            flow,
         },
         Opts {
             platform,
@@ -440,6 +462,7 @@ unsafe fn get_config(cfg: *const octelium_config_t) -> Result<Config> {
     }
 
     Ok(Config {
+        revision: 0,
         domain,
         tunnel_mode,
         dns_mode,
@@ -509,17 +532,23 @@ pub unsafe extern "C" fn octelium_tunnel_new(
 
 /// # Safety
 ///
-/// The config must be either NULL or valid as documented in octelium.h.
+/// The pointers must be either NULL or valid as documented in octelium.h.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn octelium_tunnel_set_config(
     tunnel: u64,
     config: *const octelium_config_t,
+    revision: *mut u64,
 ) -> i32 {
     do_call(|| {
         let t = get_tunnel(tunnel)?;
         let cfg = unsafe { get_config(config)? };
 
-        t.set_config(cfg)
+        let ret = t.set_config(cfg)?;
+        if let Some(revision) = unsafe { revision.as_mut() } {
+            *revision = ret;
+        }
+
+        Ok(())
     })
 }
 
@@ -576,6 +605,28 @@ pub unsafe extern "C" fn octelium_tunnel_complete_request(
 
 /// # Safety
 ///
+/// The packets must be either NULL or valid as documented in octelium.h.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn octelium_tunnel_send_packets(
+    tunnel: u64,
+    packets: *const octelium_packet_t,
+    packets_len: usize,
+) -> i32 {
+    do_call(|| {
+        let t = get_tunnel(tunnel)?;
+        let pkts = unsafe { get_slice(packets, packets_len, MAX_PACKETS, "packets")? };
+
+        t.send_packets(pkts.iter().map(|pkt| {
+            if pkt.data.is_null() {
+                return &[][..];
+            }
+            unsafe { std::slice::from_raw_parts(pkt.data, pkt.len) }
+        }))
+    })
+}
+
+/// # Safety
+///
 /// The stats must be either NULL or a valid pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn octelium_tunnel_get_stats(
@@ -595,11 +646,13 @@ pub unsafe extern "C" fn octelium_tunnel_get_stats(
                 state: ret.state,
                 gateways: ret.gateways,
                 connected_gateways: ret.connected_gateways,
+                revision: ret.revision,
                 tx_packets: ret.tx_packets,
                 tx_bytes: ret.tx_bytes,
                 rx_packets: ret.rx_packets,
                 rx_bytes: ret.rx_bytes,
-                dropped_packets: ret.dropped_packets,
+                tx_dropped_packets: ret.tx_dropped_packets,
+                rx_dropped_packets: ret.rx_dropped_packets,
             };
         }
 

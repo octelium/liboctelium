@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::hash::Hash;
 use std::net::IpAddr;
 
 use ipnetwork::IpNetwork;
@@ -34,23 +36,18 @@ impl<T> Default for RouteTable<T> {
 }
 
 impl<T> RouteTable<T> {
-    pub fn insert(&mut self, cidr: &IpNetwork, v: T) {
+    // insert returns false if the prefix already has an owner.
+    pub fn insert(&mut self, cidr: &IpNetwork, v: T) -> bool {
         match cidr {
             IpNetwork::V4(cidr) => {
                 let mask = u32::from(cidr.mask());
                 let idx = get_index(&mut self.v4, mask);
-                self.v4[idx]
-                    .1
-                    .entry(u32::from(cidr.ip()) & mask)
-                    .or_insert(v);
+                do_insert(&mut self.v4[idx].1, u32::from(cidr.ip()) & mask, v)
             }
             IpNetwork::V6(cidr) => {
                 let mask = u128::from(cidr.mask());
                 let idx = get_index(&mut self.v6, mask);
-                self.v6[idx]
-                    .1
-                    .entry(u128::from(cidr.ip()) & mask)
-                    .or_insert(v);
+                do_insert(&mut self.v6[idx].1, u128::from(cidr.ip()) & mask, v)
             }
         }
     }
@@ -65,6 +62,16 @@ impl<T> RouteTable<T> {
                 let ip = u128::from(*ip);
                 self.v6.iter().find_map(|(mask, m)| m.get(&(ip & mask)))
             }
+        }
+    }
+}
+
+fn do_insert<K: Eq + Hash, T>(m: &mut HashMap<K, T>, key: K, v: T) -> bool {
+    match m.entry(key) {
+        Entry::Occupied(_) => false,
+        Entry::Vacant(entry) => {
+            entry.insert(v);
+            true
         }
     }
 }
@@ -96,7 +103,7 @@ mod tests {
             ("fdee::1/128", 7),
             ("fdee:0:0:1::/64", 8),
         ] {
-            t.insert(&cidr.parse().unwrap(), v);
+            assert_eq!(t.insert(&cidr.parse().unwrap(), v), v != 5);
         }
 
         for (ip, v) in [

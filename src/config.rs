@@ -93,6 +93,7 @@ pub struct Gateway {
 }
 
 pub struct Config {
+    pub revision: u64,
     pub domain: String,
     pub tunnel_mode: TunnelMode,
     pub dns_mode: DNSMode,
@@ -246,6 +247,11 @@ impl Config {
 
         let servers = self.get_cluster_dns_servers();
         if servers.is_empty() {
+            if self.is_full_dns() {
+                return Err(Error::invalid_argument(
+                    "The Cluster has no DNS server that can be used by the connection",
+                ));
+            }
             return Ok(ret);
         }
 
@@ -449,6 +455,7 @@ pub mod tests {
 
     pub fn get_config() -> Config {
         Config {
+            revision: 0,
             domain: "example.com".to_string(),
             tunnel_mode: TunnelMode::WireGuard,
             dns_mode: DNSMode::Default,
@@ -614,6 +621,10 @@ pub mod tests {
         cfg.dns_mode = DNSMode::Default;
         cfg.dns_servers = vec![parse_ip("fdee::53").unwrap()];
         assert_eq!(cfg.get_network_config().unwrap().dns, None);
+
+        cfg.dns_mode = DNSMode::Full;
+        assert!(cfg.get_network_config().is_err());
+        cfg.dns_mode = DNSMode::Default;
 
         cfg.addresses = vec![parse_prefix("fdee::5/128").unwrap()];
         assert!(cfg.get_network_config().is_err());

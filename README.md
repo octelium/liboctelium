@@ -43,10 +43,13 @@ The rule that the whole library follows is:
   never reconnects it.
 * The configuration of the OS network interface is applied as a whole. In the `HOST` platform
   mode, liboctelium asks the host to apply it via an asynchronous request that returns the TUN
-  file descriptor. On iOS and macOS, the host can omit the descriptor in which case liboctelium
-  finds the utun descriptor of the packet tunnel provider by itself. In the `NATIVE` platform
-  mode, liboctelium creates and configures the TUN device by itself and it reports its actual
-  name, MTU and DNS state via `OCTELIUM_EVENT_NETWORK`.
+  file descriptor. On iOS and macOS, there is no such descriptor and the host exchanges the packets
+  of its `NEPacketTunnelFlow` in batches via `read_packets`, `octelium_tunnel_send_packets` and
+  `write_packets` instead. In the `NATIVE` platform mode, liboctelium creates and configures the TUN
+  device by itself and it reports its actual name, MTU and DNS state via `OCTELIUM_EVENT_NETWORK`.
+* Every config has a revision that is returned by `octelium_tunnel_set_config`. The state events
+  report the revision of the last applied config, so that the host knows when a change is in use.
+  The tunnel is only connected once at least one of its Gateways has been reached.
 * The WireGuard transport is a single task that owns the UDP socket, the TUN device and the state
   of every Gateway. It is built on top of the sans-IO WireGuard state machine of GotaTun. It has
   no periodic timers: it only wakes up for a packet or for the earliest deadline of a Gateway and
@@ -56,7 +59,9 @@ The rule that the whole library follows is:
   (re)connects to a Gateway. The Gateways that connect at the same time share the same token. A
   host that has to authenticate again completes the request with
   `OCTELIUM_ERR_UNAUTHENTICATED` which is reported via the tunnel state. The QUICv0 init messages
-  are the only protobuf messages of the library and they are encoded manually.
+  are the only protobuf messages of the library and they are encoded manually. The certificates of
+  the Gateways are verified by the OS, by the public CA certificates that are built into the library
+  on Android, or by the `root_certs` of the host.
 * The host reports the underlying network via `octelium_tunnel_set_network_state`. liboctelium
   suspends its transport while no network is available and rebinds it whenever the network
   changes: the WireGuard sessions are kept and the QUICv0 connections are migrated. Reporting the
@@ -70,7 +75,8 @@ The rule that the whole library follows is:
   reported as `OCTELIUM_STATE_FAILED` and it is up to the host to retry.
 * The transport sockets can be excluded from the tunnel via the optional `protect_socket`
   callback (i.e. `VpnService.protect` on Android).
-* All the callbacks are invoked sequentially from a single liboctelium thread.
+* The events and the requests are delivered sequentially from a single liboctelium thread while the
+  other callbacks are invoked from the threads that need them. All of them must return promptly.
   `octelium_tunnel_free` is a strong barrier: no callback is invoked once it returns and all
   the pending requests are abandoned. The WireGuard private key and the access tokens are kept
   in zeroizing memory.
@@ -104,7 +110,8 @@ The build produces `liboctelium.so` or `liboctelium.dylib` (`cdylib`) and `liboc
 * Android: build for `aarch64-linux-android` and `x86_64-linux-android` with the NDK clang
   as the linker. The shared library must be linked with `-Wl,-z,max-page-size=16384`.
 * iOS: build the static library for `aarch64-apple-ios` and `aarch64-apple-ios-sim` and
-  package it along with `include/octelium.h` as an XCFramework.
+  package it along with `include/octelium.h` as an XCFramework. The application must be linked with
+  the `Security` and `CoreFoundation` frameworks.
 * macOS: build for `aarch64-apple-darwin` and `x86_64-apple-darwin` and merge the libraries via
   `lipo`. The install name of the shared library is `@rpath/liboctelium.dylib`.
 
@@ -115,7 +122,8 @@ cargo test
 ```
 
 The tests include end-to-end WireGuard and QUICv0 tunnels against local Gateways and a check of
-the layout of every C struct of `include/octelium.h` against its Rust counterpart. The native
+the constants, the functions and the layout of every C struct of `include/octelium.h` against their
+Rust counterparts. The native
 platform tests create a real TUN device. On Linux, they run within a dedicated network namespace and
 they also check the interoperability with the WireGuard implementation of the kernel. On macOS, they
 run as root and they temporarily set the routes and the DNS of the machine:

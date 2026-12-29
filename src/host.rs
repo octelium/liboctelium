@@ -15,7 +15,6 @@
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CString, c_char, c_void};
-use std::net::IpAddr;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -35,7 +34,7 @@ const LOG_QUEUE_SIZE: usize = 256;
 const STATE_QUEUE_SIZE: usize = 64;
 
 thread_local! {
-    static IS_PROTECTING_SOCKET: Cell<bool> = const { Cell::new(false) };
+    static IS_CALLING: Cell<bool> = const { Cell::new(false) };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +61,13 @@ pub struct Callbacks {
     pub on_event: octelium_event_fn,
     pub on_request: octelium_request_fn,
     pub protect_socket: Option<octelium_protect_socket_fn>,
+    pub flow: Option<FlowCallbacks>,
+}
+
+#[derive(Clone, Copy)]
+pub struct FlowCallbacks {
+    pub read_packets: octelium_read_packets_fn,
+    pub write_packets: octelium_write_packets_fn,
 }
 
 // The host guarantees that its callbacks and their context can be used from
@@ -84,15 +90,6 @@ impl Request {
             Request::GetAccessToken => OCTELIUM_REQUEST_GET_ACCESS_TOKEN,
         }
     }
-
-    fn get_addresses(&self) -> Vec<IpAddr> {
-        match self {
-            Request::ApplyNetworkConfig { config, .. } => {
-                config.addresses.iter().map(|addr| addr.ip()).collect()
-            }
-            Request::GetAccessToken => Vec::new(),
-        }
-    }
 }
 
 pub enum Response {
@@ -111,6 +108,7 @@ enum Message {
     State {
         state: State,
         err: Option<Error>,
+        revision: u64,
         created_at: i64,
     },
     Log {
@@ -180,7 +178,6 @@ impl QueueInner {
 
 struct PendingRequest {
     typ: u32,
-    addresses: Vec<IpAddr>,
     tx: oneshot::Sender<Result<Response>>,
 }
 
@@ -193,8 +190,9 @@ pub struct Host {
     requests: Mutex<HashMap<u64, PendingRequest>>,
     dispatcher: Mutex<Option<JoinHandle<()>>>,
     dispatcher_id: Mutex<Option<ThreadId>>,
-    // Protecting is held while protect_socket is being called.
-    protecting: RwLock<()>,
+    // Calling is held while a callback is being called from any thread other than
+    // that of the dispatcher.
+    calling: RwLock<()>,
 }
 
 impl Host {
@@ -218,7 +216,7 @@ impl Host {
             requests: Mutex::new(HashMap::new()),
             dispatcher: Mutex::new(None),
             dispatcher_id: Mutex::new(None),
-            protecting: RwLock::new(()),
+            calling: RwLock::new(()),
         });
 
         let host = Arc::downgrade(&ret);
@@ -237,10 +235,11 @@ impl Host {
         self.log_level
     }
 
-    pub fn send_state(&self, state: State, err: Option<Error>) {
+    pub fn send_state(&self, state: State, err: Option<Error>, revision: u64) {
         self.push(Message::State {
             state,
             err,
+            revision,
             created_at: now_unix_ms(),
         });
     }
@@ -275,16 +274,7 @@ impl Host {
             return Ok(());
         };
 
-        let _guard = self.protecting.read().unwrap_or_else(|e| e.into_inner());
-
-        if self.is_closed.load(Ordering::Acquire) {
-            return Err(Error::invalid_state("The tunnel is closed"));
-        }
-
-        IS_PROTECTING_SOCKET.set(true);
-        let ret = unsafe { protect_socket(self.cb.ctx, fd) };
-        IS_PROTECTING_SOCKET.set(false);
-
+        let ret = self.call(|ctx| unsafe { protect_socket(ctx, fd) })?;
         if ret != 0 {
             return Err(Error::platform(format!(
                 "The host could not protect the socket: {ret}"
@@ -292,6 +282,40 @@ impl Host {
         }
 
         Ok(())
+    }
+
+    pub fn has_flow(&self) -> bool {
+        self.cb.flow.is_some()
+    }
+
+    pub fn read_packets(&self) -> Result<()> {
+        let Some(flow) = self.cb.flow else {
+            return Err(Error::unsupported("The host has no packet flow"));
+        };
+
+        self.call(|ctx| unsafe { (flow.read_packets)(ctx) })
+    }
+
+    pub fn write_packets(&self, pkts: &[octelium_packet_t]) -> Result<()> {
+        let Some(flow) = self.cb.flow else {
+            return Err(Error::unsupported("The host has no packet flow"));
+        };
+
+        self.call(|ctx| unsafe { (flow.write_packets)(ctx, pkts.as_ptr(), pkts.len()) })
+    }
+
+    fn call<T>(&self, f: impl FnOnce(*mut c_void) -> T) -> Result<T> {
+        let _guard = self.calling.read().unwrap_or_else(|e| e.into_inner());
+
+        if self.is_closed.load(Ordering::Acquire) {
+            return Err(Error::invalid_state("The tunnel is closed"));
+        }
+
+        IS_CALLING.set(true);
+        let ret = f(self.cb.ctx);
+        IS_CALLING.set(false);
+
+        Ok(ret)
     }
 
     pub async fn do_request(&self, request: Request, timeout: Duration) -> Result<Response> {
@@ -306,7 +330,6 @@ impl Host {
             id,
             PendingRequest {
                 typ: request.get_type(),
-                addresses: request.get_addresses(),
                 tx,
             },
         );
@@ -345,7 +368,13 @@ impl Host {
 
         let (ret, result) = match pending.typ {
             OCTELIUM_REQUEST_APPLY_NETWORK_CONFIG => {
-                match get_tun_fd(resp.tun_fd, &pending.addresses) {
+                let tun_fd = if self.has_flow() {
+                    Ok(None)
+                } else {
+                    get_tun_fd(resp.tun_fd).map(Some)
+                };
+
+                match tun_fd {
                     Ok(tun_fd) => (Ok(Response::ApplyNetworkConfig { tun_fd }), Ok(())),
                     Err(err) => (Err(Error::platform(err.message())), Err(err)),
                 }
@@ -367,7 +396,7 @@ impl Host {
     }
 
     pub fn is_callback(&self) -> bool {
-        IS_PROTECTING_SOCKET.get() || *lock(&self.dispatcher_id) == Some(thread::current().id())
+        IS_CALLING.get() || *lock(&self.dispatcher_id) == Some(thread::current().id())
     }
 
     pub fn close(&self) {
@@ -384,10 +413,10 @@ impl Host {
 
         lock(&self.requests).clear();
 
-        // The socket that is currently being protected must not outlive the
+        // The callbacks that are currently being called must not outlive the
         // host.
-        if !IS_PROTECTING_SOCKET.get() {
-            drop(self.protecting.write().unwrap_or_else(|e| e.into_inner()));
+        if !IS_CALLING.get() {
+            drop(self.calling.write().unwrap_or_else(|e| e.into_inner()));
         }
 
         let handle = lock(&self.dispatcher).take();
@@ -410,6 +439,7 @@ impl Host {
             Message::State {
                 state,
                 err,
+                revision,
                 created_at,
             } => {
                 let message = err.as_ref().map(|e| to_cstring(e.message()));
@@ -419,6 +449,7 @@ impl Host {
                     error: err.as_ref().map(|e| e.code() as i32).unwrap_or(OCTELIUM_OK),
                     log_level: 0,
                     created_at,
+                    revision,
                     message: message
                         .as_ref()
                         .map(|m| m.as_ptr())
@@ -440,6 +471,7 @@ impl Host {
                     error: OCTELIUM_OK,
                     log_level: level as u32,
                     created_at,
+                    revision: 0,
                     message: message.as_ptr(),
                     network_info: std::ptr::null(),
                 };
@@ -459,6 +491,7 @@ impl Host {
                     error: OCTELIUM_OK,
                     log_level: 0,
                     created_at,
+                    revision: 0,
                     message: std::ptr::null(),
                     network_info: &info,
                 };
@@ -540,35 +573,23 @@ fn run_dispatcher(queue: Arc<Queue>, host: std::sync::Weak<Host>) {
 }
 
 #[cfg(unix)]
-fn get_tun_fd(fd: i32, addresses: &[IpAddr]) -> Result<Option<OwnedFd>> {
+fn get_tun_fd(fd: i32) -> Result<OwnedFd> {
     use std::os::fd::BorrowedFd;
 
-    let _ = addresses;
-
     if fd < 0 {
-        #[cfg(any(target_os = "ios", target_os = "macos"))]
-        {
-            let fd = crate::tun::find_utun_fd(addresses)?;
-            let fd = unsafe { BorrowedFd::borrow_raw(fd) };
-            return fd.try_clone_to_owned().map(Some).map_err(|e| {
-                Error::platform(format!("Could not duplicate the TUN file descriptor: {e}"))
-            });
-        }
-
-        #[cfg(not(any(target_os = "ios", target_os = "macos")))]
         return Err(Error::invalid_argument(
             "The TUN file descriptor is not set",
         ));
     }
 
     let fd = unsafe { BorrowedFd::borrow_raw(fd) };
-    fd.try_clone_to_owned().map(Some).map_err(|e| {
+    fd.try_clone_to_owned().map_err(|e| {
         Error::invalid_argument(format!("Could not duplicate the TUN file descriptor: {e}"))
     })
 }
 
 #[cfg(not(unix))]
-fn get_tun_fd(_fd: i32, _addresses: &[IpAddr]) -> Result<Option<OwnedFd>> {
+fn get_tun_fd(_fd: i32) -> Result<OwnedFd> {
     Err(Error::unsupported(
         "File descriptors are not supported on this platform",
     ))
@@ -702,6 +723,20 @@ pub mod tests {
         new_host_with_ctx(std::ptr::null_mut())
     }
 
+    pub fn new_flow_host(ctx: *mut c_void, flow: FlowCallbacks) -> Arc<Host> {
+        Host::new(
+            Callbacks {
+                ctx,
+                on_event,
+                on_request,
+                protect_socket: None,
+                flow: Some(flow),
+            },
+            LogLevel::Error,
+        )
+        .unwrap()
+    }
+
     fn new_host_with_ctx(ctx: *mut c_void) -> Arc<Host> {
         Host::new(
             Callbacks {
@@ -709,6 +744,7 @@ pub mod tests {
                 on_event,
                 on_request,
                 protect_socket: Some(protect_socket),
+                flow: None,
             },
             LogLevel::Error,
         )
@@ -749,12 +785,13 @@ pub mod tests {
                 on_event: on_blocking_event,
                 on_request,
                 protect_socket: None,
+                flow: None,
             },
             LogLevel::Error,
         )
         .unwrap();
 
-        host.send_state(State::Connecting, None);
+        host.send_state(State::Connecting, None, 0);
 
         for _ in 0..4 {
             let err = host
@@ -839,6 +876,7 @@ pub mod tests {
             q.push(Message::State {
                 state: State::Connected,
                 err: None,
+                revision: 0,
                 created_at: i as i64,
             });
         }

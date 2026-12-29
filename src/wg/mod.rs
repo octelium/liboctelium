@@ -42,8 +42,8 @@ use crate::network::{NetworkState, get_reconnect_backoff};
 use crate::profile::Profile;
 use crate::resolve::{Endpoints, Resolver};
 use crate::routes::RouteTable;
-use crate::transport::{TransportCtx, TransportStatus};
-use crate::tun::{IpPacket, PACKET_BUF_SIZE, Tun};
+use crate::transport::{TransportCtx, TransportStatus, get_no_gateway_err};
+use crate::tun::{IpPacket, MAX_WRITE_PACKETS, PACKET_BUF_SIZE, Tun};
 
 use peer::{Keys, Peer, PeerConfig};
 use socket::{MAX_DATAGRAM_SIZE, RecvBuffer, SendBatch, WgSocket};
@@ -72,6 +72,7 @@ pub struct WgEngine {
 }
 
 struct WgConfig {
+    revision: u64,
     private_key: Zeroizing<[u8; 32]>,
     peers: Vec<PeerConfig>,
     mtu: usize,
@@ -152,6 +153,7 @@ struct Runner {
     out: Vec<Packet>,
     pool: PacketBufPool<PACKET_BUF_SIZE>,
     tun_pkt: Packet,
+    received: Vec<(Packet, usize)>,
 
     // The time at which the current socket has been bound.
     bound_at: Duration,
@@ -197,6 +199,7 @@ impl Runner {
             batch: SendBatch::new(),
             out: Vec::new(),
             tun_pkt: pool.get(),
+            received: Vec::new(),
             pool,
             bound_at: Duration::ZERO,
             bind_at: None,
@@ -353,7 +356,12 @@ impl Runner {
         for peer_cfg in &cfg.peers {
             if let Some(slot) = self.slots.get(&peer_cfg.public_key) {
                 for cidr in &peer_cfg.cidrs {
-                    self.routes.insert(cidr, *slot);
+                    if !self.routes.insert(cidr, *slot) {
+                        warn!(
+                            "The CIDR: {cidr} of the gw: {} already belongs to another one",
+                            peer_cfg.id
+                        );
+                    }
                 }
             }
         }
@@ -366,7 +374,7 @@ impl Runner {
             let dropped = peer.retain_queue(|pkt| {
                 IpPacket::parse(pkt).is_some_and(|ip| self.routes.get(&ip.dst) == Some(&slot))
             });
-            self.tun.stats().add_dropped(dropped as u64);
+            self.tun.stats().add_tx_dropped(dropped as u64);
         }
 
         self.is_status_stale = true;
@@ -525,7 +533,9 @@ impl Runner {
         let now = clock::now();
         let connected_gateways = self.get_connected(now);
 
-        let err = if let Some(err) = &self.bind_err {
+        let err = if self.slots.is_empty() {
+            Some(get_no_gateway_err())
+        } else if let Some(err) = &self.bind_err {
             Some(err.clone())
         } else if !self.is_healthy(now) && self.peers.iter().flatten().any(|p| p.is_failing(now)) {
             Some(Error::transport("Could not reach any Gateway"))
@@ -534,9 +544,10 @@ impl Runner {
         };
 
         let ret = TransportStatus {
+            revision: self.cfg.revision,
             gateways: self.slots.len() as u32,
             connected_gateways,
-            is_connected: err.is_none(),
+            is_connected: err.is_none() && self.is_reachable(now),
             err,
         };
 
@@ -571,6 +582,15 @@ impl Runner {
     // without a persistent keepalive are also retried.
     fn is_healthy(&self, now: Duration) -> bool {
         self.peers.iter().flatten().any(|p| p.is_healthy(now))
+    }
+
+    // is_reachable returns whether any gw is healthy or is only contacted once
+    // there is traffic.
+    fn is_reachable(&self, now: Duration) -> bool {
+        self.peers
+            .iter()
+            .flatten()
+            .any(|p| p.is_healthy(now) || (p.cfg.keepalive.is_none() && !p.is_failing(now)))
     }
 
     async fn handle_timers(&mut self) {
@@ -646,7 +666,7 @@ impl Runner {
             .and_then(|slot| Some((slot, self.peers[slot].as_mut()?)));
 
         let Some((slot, peer)) = peer else {
-            self.tun.stats().add_dropped(1);
+            self.tun.stats().add_tx_dropped(1);
             return;
         };
 
@@ -654,7 +674,7 @@ impl Runner {
 
         let is_queue_empty = peer.queue_len() == 0;
         if !peer.send(pkt, now, &mut self.out) {
-            self.tun.stats().add_dropped(1);
+            self.tun.stats().add_tx_dropped(1);
         }
 
         // The queues must not consume the memory of the whole process.
@@ -678,12 +698,13 @@ impl Runner {
             if i != slot && peer.queue_len() > 0 {
                 n += 1;
                 if n >= max {
-                    self.tun.stats().add_dropped(peer.clear_queue() as u64);
+                    self.tun.stats().add_tx_dropped(peer.clear_queue() as u64);
                 }
             }
         }
     }
 
+    // handle_incoming only fails once the TUN device is closed.
     async fn handle_incoming(&mut self) -> io::Result<()> {
         let Some(mut buf) = self.recv_buf.take() else {
             return Ok(());
@@ -694,9 +715,12 @@ impl Runner {
 
         for i in 1..=MAX_READS {
             for (src, data) in buf.iter() {
-                ret = self.handle_datagram(src, data, now).await;
-                if ret.is_err() {
-                    break;
+                self.handle_datagram(src, data, now).await;
+                if self.received.len() >= MAX_WRITE_PACKETS {
+                    ret = self.write_received().await;
+                    if ret.is_err() {
+                        break;
+                    }
                 }
             }
 
@@ -713,18 +737,23 @@ impl Runner {
         self.flush().await;
         self.recv_buf = Some(buf);
 
+        ret.and(self.write_received().await)
+    }
+
+    async fn write_received(&mut self) -> io::Result<()> {
+        if self.received.is_empty() {
+            return Ok(());
+        }
+
+        let ret = self.tun.write(&self.received).await;
+        self.received.clear();
+
         ret
     }
 
-    // handle_datagram only fails once the TUN device is closed.
-    async fn handle_datagram(
-        &mut self,
-        src: SocketAddr,
-        data: &[u8],
-        now: Duration,
-    ) -> io::Result<()> {
+    async fn handle_datagram(&mut self, src: SocketAddr, data: &[u8], now: Duration) {
         if data.is_empty() || data.len() > MAX_DATAGRAM_SIZE {
-            return Ok(());
+            return;
         }
 
         let is_data = data[0] != MSG_TYPE_HANDSHAKE_INIT && data[0] != MSG_TYPE_HANDSHAKE_RESPONSE;
@@ -740,9 +769,9 @@ impl Runner {
             Ok(kind) => kind,
             Err(TunnResult::WriteToNetwork(reply)) => {
                 self.push_to(src, &reply.into()).await;
-                return Ok(());
+                return;
             }
-            Err(_) => return Ok(()),
+            Err(_) => return,
         };
 
         let slot = match &kind {
@@ -758,7 +787,7 @@ impl Runner {
 
         let Some((slot, peer)) = slot.and_then(|slot| Some((*slot, self.peers[*slot].as_mut()?)))
         else {
-            return Ok(());
+            return;
         };
 
         let pkt = peer.receive(kind, src, now, &mut self.out);
@@ -766,18 +795,15 @@ impl Runner {
         self.push(slot).await;
 
         let Some(pkt) = pkt else {
-            return Ok(());
+            return;
         };
 
         // Every Gateway can only send the packets of its own CIDRs.
         match IpPacket::parse(&pkt) {
             Some(ip) if self.routes.get(&ip.src) == Some(&slot) => {
-                self.tun.write(&pkt[..ip.len]).await
+                self.received.push((pkt, ip.len));
             }
-            _ => {
-                self.tun.stats().add_dropped(1);
-                Ok(())
-            }
+            _ => self.tun.stats().add_rx_dropped(1),
         }
     }
 
@@ -797,7 +823,7 @@ impl Runner {
 
             match endpoint {
                 Some(endpoint) => self.push_to(endpoint, &pkt).await,
-                None => self.tun.stats().add_dropped(1),
+                None => self.tun.stats().add_tx_dropped(1),
             }
         }
 
@@ -843,7 +869,7 @@ impl Runner {
             Err(ret) => ret,
         };
 
-        self.tun.stats().add_dropped(segments as u64);
+        self.tun.stats().add_tx_dropped(segments as u64);
 
         if self.send_err != Some(err.kind()) {
             self.send_err = Some(err.kind());
@@ -959,6 +985,7 @@ fn get_wg_config(cfg: &Config) -> Result<WgConfig> {
     }
 
     Ok(WgConfig {
+        revision: cfg.revision,
         private_key,
         peers,
         mtu: cfg.get_mtu() as usize,

@@ -20,7 +20,9 @@ pub struct Stats {
     tx_bytes: AtomicU64,
     rx_packets: AtomicU64,
     rx_bytes: AtomicU64,
-    dropped_packets: AtomicU64,
+    tx_dropped_packets: AtomicU64,
+    rx_dropped_packets: AtomicU64,
+    revision: AtomicU64,
     state: AtomicU32,
     gateways: AtomicU32,
     connected_gateways: AtomicU32,
@@ -31,11 +33,13 @@ pub struct Snapshot {
     pub state: u32,
     pub gateways: u32,
     pub connected_gateways: u32,
+    pub revision: u64,
     pub tx_packets: u64,
     pub tx_bytes: u64,
     pub rx_packets: u64,
     pub rx_bytes: u64,
-    pub dropped_packets: u64,
+    pub tx_dropped_packets: u64,
+    pub rx_dropped_packets: u64,
 }
 
 impl Stats {
@@ -49,12 +53,17 @@ impl Stats {
         self.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
     }
 
-    pub fn add_dropped(&self, n: u64) {
-        self.dropped_packets.fetch_add(n, Ordering::Relaxed);
+    pub fn add_tx_dropped(&self, n: u64) {
+        self.tx_dropped_packets.fetch_add(n, Ordering::Relaxed);
     }
 
-    pub fn set_state(&self, state: u32) {
+    pub fn add_rx_dropped(&self, n: u64) {
+        self.rx_dropped_packets.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn set_state(&self, state: u32, revision: u64) {
         self.state.store(state, Ordering::Relaxed);
+        self.revision.store(revision, Ordering::Relaxed);
     }
 
     pub fn set_gateways(&self, gateways: u32, connected_gateways: u32) {
@@ -68,11 +77,13 @@ impl Stats {
             state: self.state.load(Ordering::Relaxed),
             gateways: self.gateways.load(Ordering::Relaxed),
             connected_gateways: self.connected_gateways.load(Ordering::Relaxed),
+            revision: self.revision.load(Ordering::Relaxed),
             tx_packets: self.tx_packets.load(Ordering::Relaxed),
             tx_bytes: self.tx_bytes.load(Ordering::Relaxed),
             rx_packets: self.rx_packets.load(Ordering::Relaxed),
             rx_bytes: self.rx_bytes.load(Ordering::Relaxed),
-            dropped_packets: self.dropped_packets.load(Ordering::Relaxed),
+            tx_dropped_packets: self.tx_dropped_packets.load(Ordering::Relaxed),
+            rx_dropped_packets: self.rx_dropped_packets.load(Ordering::Relaxed),
         }
     }
 }

@@ -28,6 +28,8 @@ use crate::wg::WgEngine;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TransportStatus {
+    // Revision is that of the config that the status belongs to.
+    pub revision: u64,
     pub gateways: u32,
     pub connected_gateways: u32,
     // IsConnected is false whenever no Gateway is currently reachable or
@@ -91,4 +93,8 @@ impl Transport {
             Transport::QUICV0(e) => e.stop().await,
         }
     }
+}
+
+pub fn get_no_gateway_err() -> Error {
+    Error::transport("The Cluster has no usable Gateway")
 }

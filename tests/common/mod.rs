@@ -20,7 +20,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixDatagram;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use octelium::abi::*;
@@ -28,11 +28,15 @@ use octelium::capi::*;
 
 const TUN_BUF_SIZE: usize = 128 * 1024;
 
+const FLOW_READ_TIMEOUT: Duration = Duration::from_millis(100);
+const MAX_FLOW_PACKETS: usize = 8;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Event {
     pub typ: u32,
     pub state: u32,
     pub error: i32,
+    pub revision: u64,
     pub message: String,
     pub network_info: Option<NetworkInfo>,
 }
@@ -70,7 +74,15 @@ pub struct TestHost {
     pub network_configs: Mutex<Vec<NetworkConfig>>,
     pub token_requests: AtomicU64,
     pub protected: Mutex<Vec<i32>>,
+    pub flow_calls: AtomicU64,
+    flow: Mutex<Option<TestFlow>>,
     cond: Condvar,
+}
+
+// TestFlow emulates the packet flow of the host over the socket of a TunPair.
+struct TestFlow {
+    sock: UnixDatagram,
+    read_tx: mpsc::Sender<()>,
 }
 
 impl TestHost {
@@ -88,18 +100,20 @@ impl TestHost {
             network_configs: Mutex::new(Vec::new()),
             token_requests: AtomicU64::new(0),
             protected: Mutex::new(Vec::new()),
+            flow_calls: AtomicU64::new(0),
+            flow: Mutex::new(None),
             cond: Condvar::new(),
         })
     }
 
     pub fn get_opts(self: &Arc<Self>) -> octelium_tunnel_opts_t {
-        // The context is intentionally leaked so that it outlives the tunnel
-        // even if a test panics before freeing it.
         octelium_tunnel_opts_t {
-            ctx: Arc::into_raw(self.clone()) as *mut c_void,
+            ctx: Arc::as_ptr(self) as *mut c_void,
             on_event: Some(on_event),
             on_request: Some(on_request),
             protect_socket: Some(protect_socket),
+            read_packets: None,
+            write_packets: None,
             platform: OCTELIUM_PLATFORM_HOST,
             log_level: OCTELIUM_LOG_LEVEL_DEBUG,
             device_name: std::ptr::null(),
@@ -126,7 +140,42 @@ impl TestHost {
         let ret = unsafe { octelium_tunnel_new(OCTELIUM_ABI_VERSION, opts, &mut tunnel) };
         assert_eq!(ret, OCTELIUM_OK, "{}", get_last_error());
         self.tunnel.store(tunnel, Ordering::SeqCst);
-        TunnelGuard(tunnel)
+        TunnelGuard {
+            id: tunnel,
+            _host: self.clone(),
+        }
+    }
+
+    // new_flow_tunnel exchanges the packets of the TunPair without passing its
+    // file descriptor to the tunnel.
+    pub fn new_flow_tunnel(
+        self: &Arc<Self>,
+        tun: &TunPair,
+        opts: &octelium_tunnel_opts_t,
+    ) -> TunnelGuard {
+        let (read_tx, read_rx) = mpsc::channel();
+        let sock = tun.tunnel_side.try_clone().unwrap();
+        *self.flow.lock().unwrap() = Some(TestFlow {
+            sock: sock.try_clone().unwrap(),
+            read_tx,
+        });
+
+        let guard = self.new_tunnel_with_opts(&octelium_tunnel_opts_t {
+            read_packets: Some(read_packets),
+            write_packets: Some(write_packets),
+            ..*opts
+        });
+
+        let tunnel = guard.id();
+        std::thread::spawn(move || {
+            for _ in read_rx {
+                if send_flow_packets(tunnel, &sock) != OCTELIUM_OK {
+                    return;
+                }
+            }
+        });
+
+        guard
     }
 
     pub fn get_states(&self) -> Vec<Event> {
@@ -165,6 +214,10 @@ impl TestHost {
 
     pub fn wait_error(&self, error: i32, timeout: Duration) -> Event {
         self.wait_state_with(|e| e.error == error, timeout)
+    }
+
+    pub fn wait_revision(&self, revision: u64, timeout: Duration) -> Event {
+        self.wait_state_with(|e| e.revision == revision, timeout)
     }
 
     fn wait_state_with(&self, f: impl Fn(&Event) -> bool, timeout: Duration) -> Event {
@@ -210,17 +263,20 @@ impl TestHost {
 }
 
 // TunnelGuard frees the tunnel once it is dropped.
-pub struct TunnelGuard(pub u64);
+pub struct TunnelGuard {
+    id: u64,
+    _host: Arc<TestHost>,
+}
 
 impl TunnelGuard {
     pub fn id(&self) -> u64 {
-        self.0
+        self.id
     }
 }
 
 impl Drop for TunnelGuard {
     fn drop(&mut self) {
-        octelium_tunnel_free(self.0);
+        octelium_tunnel_free(self.id);
     }
 }
 
@@ -267,6 +323,7 @@ unsafe extern "C" fn on_event(ctx: *mut c_void, event: *const octelium_event_t) 
         typ: event.typ,
         state: event.state,
         error: event.error,
+        revision: event.revision,
         message: unsafe { get_string(event.message) },
         network_info: unsafe { event.network_info.as_ref() }.map(|info| NetworkInfo {
             device_name: unsafe { get_string(info.device_name) },
@@ -354,6 +411,54 @@ unsafe extern "C" fn protect_socket(ctx: *mut c_void, fd: i32) -> i32 {
     let host = unsafe { &*(ctx as *const TestHost) };
     host.protected.lock().unwrap().push(fd);
     host.protect_result.load(Ordering::SeqCst)
+}
+
+unsafe extern "C" fn read_packets(ctx: *mut c_void) {
+    let host = unsafe { &*(ctx as *const TestHost) };
+    host.flow_calls.fetch_add(1, Ordering::SeqCst);
+
+    let flow = host.flow.lock().unwrap();
+    let _ = flow.as_ref().unwrap().read_tx.send(());
+}
+
+unsafe extern "C" fn write_packets(
+    ctx: *mut c_void,
+    packets: *const octelium_packet_t,
+    packets_len: usize,
+) {
+    let host = unsafe { &*(ctx as *const TestHost) };
+    host.flow_calls.fetch_add(1, Ordering::SeqCst);
+
+    let flow = host.flow.lock().unwrap();
+    for pkt in unsafe { std::slice::from_raw_parts(packets, packets_len) } {
+        let pkt = unsafe { std::slice::from_raw_parts(pkt.data, pkt.len) };
+        flow.as_ref().unwrap().sock.send(pkt).unwrap();
+    }
+}
+
+// send_flow_packets sends an empty list if there is nothing to be read in time.
+fn send_flow_packets(tunnel: u64, sock: &UnixDatagram) -> i32 {
+    let mut bufs: Vec<Vec<u8>> = Vec::new();
+    let mut buf = vec![0u8; 65536];
+
+    sock.set_read_timeout(Some(FLOW_READ_TIMEOUT)).unwrap();
+    while bufs.len() < MAX_FLOW_PACKETS
+        && let Ok(n) = sock.recv(&mut buf)
+    {
+        bufs.push(buf[..n].to_vec());
+        sock.set_read_timeout(Some(Duration::from_millis(1)))
+            .unwrap();
+    }
+
+    let pkts: Vec<octelium_packet_t> = bufs
+        .iter()
+        .map(|buf| octelium_packet_t {
+            data: buf.as_ptr(),
+            len: buf.len(),
+        })
+        .collect();
+
+    unsafe { octelium_tunnel_send_packets(tunnel, pkts.as_ptr(), pkts.len()) }
 }
 
 // TunPair is a pair of connected datagram sockets that emulates a TUN
@@ -625,7 +730,15 @@ impl ConfigSpec {
     }
 
     pub fn apply(&self, tunnel: u64) -> i32 {
-        self.with_c(|cfg| unsafe { octelium_tunnel_set_config(tunnel, cfg) })
+        self.with_c(|cfg| unsafe { octelium_tunnel_set_config(tunnel, cfg, std::ptr::null_mut()) })
+    }
+
+    // apply_revision returns the revision of the config.
+    pub fn apply_revision(&self, tunnel: u64) -> u64 {
+        let mut ret = 0;
+        let res = self.with_c(|cfg| unsafe { octelium_tunnel_set_config(tunnel, cfg, &mut ret) });
+        assert_eq!(res, OCTELIUM_OK, "{}", get_last_error());
+        ret
     }
 }
 
