@@ -327,6 +327,12 @@ impl Peer {
         ret
     }
 
+    pub fn retain_queue(&mut self, f: impl Fn(&[u8]) -> bool) -> usize {
+        let len = self.queue.len();
+        self.queue.retain(|pkt| f(pkt));
+        len - self.queue.len()
+    }
+
     // receive handles a packet of the peer. It returns the decrypted packet,
     // if any.
     pub fn receive(

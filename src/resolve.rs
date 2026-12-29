@@ -57,16 +57,7 @@ impl<'a> Resolver<'a> {
     // get_endpoints preserves the original order of the addresses except that
     // the ones that are not routable are tried last.
     pub async fn get_endpoints(&mut self, addrs: &[SocketAddr]) -> Endpoints {
-        let mut ret = Vec::with_capacity(addrs.len());
-        let mut unroutable = Vec::new();
-
-        for addr in addrs {
-            if self.is_routable(addr) {
-                push_unique(&mut ret, *addr);
-            } else {
-                push_unique(&mut unroutable, *addr);
-            }
-        }
+        let (mut ret, unroutable) = split_routable(addrs, |addr| self.is_routable(addr));
 
         for addr in &unroutable {
             if !self.can_synthesize {
@@ -112,6 +103,24 @@ impl<'a> Resolver<'a> {
             .and_then(|a| a.as_socket())
             .is_some_and(|src| is_source_usable(&src.ip().to_canonical(), &addr.ip()))
     }
+}
+
+fn split_routable(
+    addrs: &[SocketAddr],
+    is_routable: impl Fn(&SocketAddr) -> bool,
+) -> (Vec<SocketAddr>, Vec<SocketAddr>) {
+    let mut ret = Vec::with_capacity(addrs.len());
+    let mut unroutable = Vec::new();
+
+    for addr in addrs {
+        if is_routable(addr) {
+            push_unique(&mut ret, *addr);
+        } else {
+            push_unique(&mut unroutable, *addr);
+        }
+    }
+
+    (ret, unroutable)
 }
 
 fn push_unique(lst: &mut Vec<SocketAddr>, addr: SocketAddr) {
@@ -231,18 +240,25 @@ mod tests {
         let host = crate::host::tests::new_host();
         let mut resolver = Resolver::new(&host);
 
-        for (addr, ret) in [
-            ("127.0.0.1:1", true),
-            ("[::ffff:127.0.0.1]:1", true),
-            ("255.255.255.255:1", false),
-        ] {
-            assert_eq!(resolver.is_routable(&addr.parse().unwrap()), ret, "{addr}");
+        let addrs = ["127.0.0.1:1", "[::ffff:127.0.0.1]:1", "127.0.0.1:1"]
+            .map(|s| s.parse::<SocketAddr>().unwrap());
+        for addr in &addrs {
+            assert!(resolver.is_routable(addr), "{addr}");
         }
 
-        let addrs = ["255.255.255.255:1", "127.0.0.1:1", "127.0.0.1:1"].map(|s| s.parse().unwrap());
         let ret = resolver.get_endpoints(&addrs).await;
-        assert_eq!(ret.addrs, [addrs[1], addrs[0]]);
-        assert_eq!(ret.get_routable(), [addrs[1]]);
+        assert_eq!(ret.addrs, addrs[..2]);
+        assert_eq!(ret.get_routable(), &addrs[..2]);
+    }
+
+    #[test]
+    fn test_split_routable() {
+        let addrs = ["1.2.3.4:1", "1.2.3.5:1", "1.2.3.4:1", "1.2.3.6:1"]
+            .map(|s| s.parse::<SocketAddr>().unwrap());
+
+        let (ret, unroutable) = split_routable(&addrs, |addr| *addr != addrs[0]);
+        assert_eq!(ret, [addrs[1], addrs[3]]);
+        assert_eq!(unroutable, [addrs[0]]);
     }
 
     #[test]

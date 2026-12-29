@@ -24,6 +24,12 @@ jobs:
           rustup default stable
       - run: make lint
       - run: cargo test --locked
+      - name: Install the network tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends iproute2 wireguard-tools
       - name: Allow the unprivileged user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Load the WireGuard kernel module

@@ -65,13 +65,25 @@ struct TunInner {
 
 // Tun is a TUN interface whose file descriptor can be swapped whenever the
 // host establishes the tunnel interface again (e.g. VpnService.Builder on
-// Android creates a new interface upon every reconfiguration). Every clone
+// Android creates a new interface upon every reconfiguration). Every reader
 // keeps its own view of the current file descriptor.
 pub struct Tun {
     inner: Arc<TunInner>,
     fd_rx: watch::Receiver<Option<Arc<TunFd>>>,
     cur: Option<Arc<TunFd>>,
     failed_id: u64,
+}
+
+impl TunInner {
+    fn set_failed(&self, id: u64) -> bool {
+        self.failed_tx.send_if_modified(|cur| {
+            if id <= *cur || id != self.cur_id.load(Ordering::Acquire) {
+                return false;
+            }
+            *cur = id;
+            true
+        })
+    }
 }
 
 impl Clone for Tun {
@@ -152,12 +164,12 @@ impl Tun {
 
     fn from_inner(inner: Arc<TunInner>) -> Tun {
         let mut fd_rx = inner.fd_tx.subscribe();
-        let cur = fd_rx.borrow_and_update().clone();
+        fd_rx.mark_changed();
 
         Tun {
             inner,
             fd_rx,
-            cur,
+            cur: None,
             failed_id: 0,
         }
     }
@@ -207,7 +219,7 @@ impl Tun {
         }
 
         self.failed_id = id;
-        self.inner.failed_tx.send_replace(id);
+        self.inner.set_failed(id);
     }
 
     // get_current returns the current file descriptor unless it has failed.
@@ -278,11 +290,36 @@ impl Tun {
             Err(e) => {
                 self.inner.stats.add_dropped(1);
                 debug!("Could not write to the TUN device: {e}");
+
+                if is_closed_err(&e) && self.inner.set_failed(cur.id) {
+                    warn!("The TUN device no longer accepts packets: {e}");
+                }
             }
         }
 
         Ok(())
     }
+}
+
+fn is_closed_err(err: &io::Error) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if err.raw_os_error() == Some(libc::EBADFD) {
+        return true;
+    }
+
+    matches!(
+        err.raw_os_error(),
+        Some(
+            libc::EBADF
+                | libc::ENXIO
+                | libc::ENODEV
+                | libc::EPIPE
+                | libc::ENOTCONN
+                | libc::EDESTADDRREQ
+                | libc::ECONNREFUSED
+                | libc::ECONNRESET
+        )
+    )
 }
 
 fn get_closed_err() -> io::Error {
@@ -541,6 +578,75 @@ mod tests {
         tun.close();
         assert!(tun.read(&mut buf).await.is_err());
         assert!(tun.write(b"x").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_tun_swap() {
+        let (a, os_a) = UnixDatagram::pair().unwrap();
+        let tun = Tun::new(a.into(), Arc::new(Stats::default())).unwrap();
+        let writer = tun.clone();
+        let mut reader = tun.clone();
+        let mut buf = [0u8; PACKET_BUF_SIZE];
+
+        os_a.send(b"one").unwrap();
+        assert_eq!(reader.read(&mut buf).await.unwrap(), 3);
+        writer.write(b"two").await.unwrap();
+        assert_eq!(os_a.recv(&mut buf).unwrap(), 3);
+
+        let (b, os_b) = UnixDatagram::pair().unwrap();
+        tun.swap(b.into()).unwrap();
+        os_b.send(b"three").unwrap();
+        assert_eq!(reader.read(&mut buf).await.unwrap(), 5);
+        assert!(os_a.send(b"x").is_err());
+
+        writer.write(b"four").await.unwrap();
+        assert_eq!(os_b.recv(&mut buf).unwrap(), 4);
+    }
+
+    #[tokio::test]
+    async fn test_tun_write_failure() {
+        const TIMEOUT: Duration = Duration::from_secs(5);
+
+        let (a, os_a) = UnixDatagram::pair().unwrap();
+        let tun = Tun::new(a.into(), Arc::new(Stats::default())).unwrap();
+
+        drop(os_a);
+        tun.write(b"x").await.unwrap();
+        assert_eq!(tun.stats().get().dropped_packets, 1);
+        tokio::time::timeout(TIMEOUT, tun.wait_failed())
+            .await
+            .unwrap();
+
+        let (b, os_b) = UnixDatagram::pair().unwrap();
+        tun.swap(b.into()).unwrap();
+        assert!(!tun.inner.set_failed(1));
+        tun.write(b"y").await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), tun.wait_failed())
+                .await
+                .is_err()
+        );
+
+        drop(os_b);
+    }
+
+    #[test]
+    fn test_is_closed_err() {
+        for (err, ret) in [
+            (libc::ENXIO, true),
+            (libc::EBADF, true),
+            (libc::EAGAIN, false),
+            (libc::ENOBUFS, false),
+            (libc::EMSGSIZE, false),
+            (libc::EINVAL, false),
+        ] {
+            assert_eq!(
+                is_closed_err(&io::Error::from_raw_os_error(err)),
+                ret,
+                "{err}"
+            );
+        }
+        assert!(!is_closed_err(&io::ErrorKind::TimedOut.into()));
     }
 
     #[tokio::test]

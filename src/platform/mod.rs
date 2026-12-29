@@ -96,6 +96,17 @@ impl Platform {
         }
     }
 
+    pub fn is_applied(&self, cfg: &NetworkConfig) -> bool {
+        match self {
+            Platform::Host(_) => {
+                let _ = cfg;
+                true
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Platform::Native(p) => p.is_applied(cfg),
+        }
+    }
+
     pub fn get_network_info(&self) -> Option<NetworkInfo> {
         match self {
             Platform::Host(_) => None,

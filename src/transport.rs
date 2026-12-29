@@ -26,24 +26,14 @@ use crate::quicv0::QuicEngine;
 use crate::tun::Tun;
 use crate::wg::WgEngine;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TransportStatus {
     pub gateways: u32,
     pub connected_gateways: u32,
-    // IsConnected is false whenever no Gateway is currently reachable.
+    // IsConnected is false whenever no Gateway is currently reachable or
+    // whenever the transport has not reported its status yet.
     pub is_connected: bool,
     pub err: Option<Error>,
-}
-
-impl Default for TransportStatus {
-    fn default() -> Self {
-        TransportStatus {
-            gateways: 0,
-            connected_gateways: 0,
-            is_connected: true,
-            err: None,
-        }
-    }
 }
 
 // TransportCtx is what the transports need from the tunnel. The transports

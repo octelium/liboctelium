@@ -61,6 +61,7 @@ pub struct Tunnel {
     cancel: CancellationToken,
     controller: Mutex<Option<JoinHandle<()>>>,
     is_closed: AtomicBool,
+    closing: Mutex<()>,
 }
 
 impl Tunnel {
@@ -112,6 +113,7 @@ impl Tunnel {
             transport: None,
             domain: String::new(),
             net_cfg: None,
+            is_stale: false,
             network_info: None,
             state: State::Idle,
             err: None,
@@ -132,6 +134,7 @@ impl Tunnel {
             cancel,
             controller: Mutex::new(Some(handle)),
             is_closed: AtomicBool::new(false),
+            closing: Mutex::new(()),
         }))
     }
 
@@ -182,6 +185,12 @@ impl Tunnel {
     }
 
     pub fn close(&self) {
+        if self.is_closed.load(Ordering::Acquire) && self.host.is_callback() {
+            return;
+        }
+
+        let _guard = lock(&self.closing);
+
         if self.is_closed.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -237,6 +246,7 @@ struct Controller {
     domain: String,
     // The network config that is currently applied to the interface.
     net_cfg: Option<NetworkConfig>,
+    is_stale: bool,
     network_info: Option<NetworkInfo>,
     state: State,
     err: Option<Error>,
@@ -367,10 +377,16 @@ impl Controller {
             self.update_state();
         }
 
+        if self.transport.is_some() && self.domain != cfg.domain {
+            debug!("The domain has changed. Closing the transport");
+            self.stop_transport().await;
+            self.update_state();
+        }
+
         // The Gateways are updated even if the current interface could not be
-        // reconfigured.
+        // reconfigured unless they belong to another Cluster.
         let ret = match &self.net_cfg {
-            Some(cur) if cur.is_equivalent(&net_cfg) => Ok(()),
+            Some(cur) if cur.is_equivalent(&net_cfg) && !self.is_stale => Ok(()),
             _ => self.apply_network_config(net_cfg).await,
         };
 
@@ -378,10 +394,14 @@ impl Controller {
             return ret.and(Err(Error::platform("The TUN device is not available")));
         };
 
+        if ret.is_err() && self.domain != cfg.domain {
+            return ret;
+        }
+
         if let Some(transport) = &self.transport
-            && (transport.get_mode() != cfg.tunnel_mode || self.domain != cfg.domain)
+            && transport.get_mode() != cfg.tunnel_mode
         {
-            debug!("The tunnel mode or the domain has changed. Replacing the transport");
+            debug!("The tunnel mode has changed. Replacing the transport");
             self.stop_transport().await;
         }
 
@@ -397,6 +417,7 @@ impl Controller {
     }
 
     async fn apply_network_config(&mut self, net_cfg: NetworkConfig) -> Result<()> {
+        self.is_stale = true;
         let fd = self.platform.apply(&net_cfg).await?;
 
         if let Some(fd) = fd {
@@ -415,6 +436,7 @@ impl Controller {
             }
         }
 
+        self.is_stale = !self.platform.is_applied(&net_cfg);
         self.net_cfg = Some(net_cfg);
 
         let info = self.platform.get_network_info();
@@ -436,7 +458,7 @@ impl Controller {
             };
         }
 
-        if !self.network_rx.borrow().is_available {
+        if self.net_cfg.is_none() || !self.network_rx.borrow().is_available {
             return State::Reconnecting;
         }
 

@@ -62,6 +62,10 @@ pub struct TestHost {
     pub tun_fd: AtomicI32,
     pub access_token: Mutex<String>,
     pub token_result: AtomicI32,
+    pub network_result: AtomicI32,
+    pub protect_result: AtomicI32,
+    pub event_delay_ms: AtomicU64,
+    pub running_events: AtomicU64,
     pub events: Mutex<Vec<Event>>,
     pub network_configs: Mutex<Vec<NetworkConfig>>,
     pub token_requests: AtomicU64,
@@ -76,6 +80,10 @@ impl TestHost {
             tun_fd: AtomicI32::new(-1),
             access_token: Mutex::new("access-token".to_string()),
             token_result: AtomicI32::new(OCTELIUM_OK),
+            network_result: AtomicI32::new(OCTELIUM_OK),
+            protect_result: AtomicI32::new(0),
+            event_delay_ms: AtomicU64::new(0),
+            running_events: AtomicU64::new(0),
             events: Mutex::new(Vec::new()),
             network_configs: Mutex::new(Vec::new()),
             token_requests: AtomicU64::new(0),
@@ -152,6 +160,14 @@ impl TestHost {
     }
 
     pub fn wait_state(&self, state: u32, timeout: Duration) -> Event {
+        self.wait_state_with(|e| e.state == state, timeout)
+    }
+
+    pub fn wait_error(&self, error: i32, timeout: Duration) -> Event {
+        self.wait_state_with(|e| e.error == error, timeout)
+    }
+
+    fn wait_state_with(&self, f: impl Fn(&Event) -> bool, timeout: Duration) -> Event {
         let deadline = Instant::now() + timeout;
         let mut events = self.events.lock().unwrap();
         loop {
@@ -159,7 +175,7 @@ impl TestHost {
                 .iter()
                 .rev()
                 .find(|e| e.typ == OCTELIUM_EVENT_STATE)
-                .filter(|e| e.state == state)
+                .filter(|e| f(e))
             {
                 return ev.clone();
             }
@@ -168,7 +184,7 @@ impl TestHost {
             if now >= deadline {
                 drop(events);
                 panic!(
-                    "Timed out waiting for state {state}. States: {:?}",
+                    "Timed out waiting for the state. States: {:?}",
                     self.get_states()
                 );
             }
@@ -263,6 +279,12 @@ unsafe extern "C" fn on_event(ctx: *mut c_void, event: *const octelium_event_t) 
         eprintln!("event: {ev:?}");
     }
 
+    host.running_events.fetch_add(1, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(
+        host.event_delay_ms.load(Ordering::SeqCst),
+    ));
+    host.running_events.fetch_sub(1, Ordering::SeqCst);
+
     host.events.lock().unwrap().push(ev);
     host.cond.notify_all();
 }
@@ -300,7 +322,7 @@ unsafe extern "C" fn on_request(
             host.network_configs.lock().unwrap().push(ret);
 
             let resp = octelium_response_t {
-                result: OCTELIUM_OK,
+                result: host.network_result.load(Ordering::SeqCst),
                 message: std::ptr::null(),
                 tun_fd: host.tun_fd.load(Ordering::SeqCst),
                 access_token: std::ptr::null(),
@@ -331,7 +353,7 @@ unsafe extern "C" fn on_request(
 unsafe extern "C" fn protect_socket(ctx: *mut c_void, fd: i32) -> i32 {
     let host = unsafe { &*(ctx as *const TestHost) };
     host.protected.lock().unwrap().push(fd);
-    0
+    host.protect_result.load(Ordering::SeqCst)
 }
 
 // TunPair is a pair of connected datagram sockets that emulates a TUN

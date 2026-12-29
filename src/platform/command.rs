@@ -12,13 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::io;
-use std::process::{Command, Stdio};
+use std::io::{self, Read};
+use std::process::{ChildStderr, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::errors::{Error, Result};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
+const MAX_STDERR_LEN: u64 = 4096;
 
 // run_command returns the trimmed standard error of the command.
 pub fn run_command(cmd: &mut Command, timeout: Duration) -> Result<String> {
@@ -30,6 +31,11 @@ pub fn run_command(cmd: &mut Command, timeout: Duration) -> Result<String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| Error::platform(format!("Could not run {name}: {e}")))?;
+
+    let stderr = child
+        .stderr
+        .take()
+        .map(|itm| std::thread::spawn(move || read_stderr(itm)));
 
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -47,11 +53,7 @@ pub fn run_command(cmd: &mut Command, timeout: Duration) -> Result<String> {
         }
     };
 
-    let stderr = child
-        .stderr
-        .take()
-        .and_then(|s| io::read_to_string(s).ok())
-        .unwrap_or_default();
+    let stderr = stderr.and_then(|itm| itm.join().ok()).unwrap_or_default();
     let stderr = stderr.trim();
 
     if !status.success() {
@@ -59,6 +61,14 @@ pub fn run_command(cmd: &mut Command, timeout: Duration) -> Result<String> {
     }
 
     Ok(stderr.to_string())
+}
+
+fn read_stderr(mut arg: ChildStderr) -> String {
+    let mut ret = Vec::new();
+    let _ = arg.by_ref().take(MAX_STDERR_LEN).read_to_end(&mut ret);
+    let _ = io::copy(&mut arg, &mut io::sink());
+
+    String::from_utf8_lossy(&ret).into_owned()
 }
 
 #[cfg(test)]
@@ -81,6 +91,12 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.message().contains("invalid"), "{err}");
+
+        let ret = run_command(
+            Command::new("sh").args(["-c", "head -c 200000 /dev/zero | tr '\\0' a >&2"]),
+            TIMEOUT,
+        );
+        assert_eq!(ret.unwrap().len() as u64, MAX_STDERR_LEN);
 
         let start = Instant::now();
         let err = run_command(Command::new("sleep").arg("30"), Duration::from_millis(50));

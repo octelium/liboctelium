@@ -92,6 +92,10 @@ impl NativePlatform {
         Ok(Some(fd))
     }
 
+    pub fn is_applied(&self, cfg: &NetworkConfig) -> bool {
+        self.dev.as_ref().is_some_and(|dev| dev.is_applied(cfg))
+    }
+
     pub fn get_network_info(&self) -> Option<NetworkInfo> {
         self.dev.as_ref().map(|dev| dev.get_network_info())
     }
@@ -123,11 +127,35 @@ impl<T: Interface> Device<T> {
         }
     }
 
+    fn is_applied(&self, cfg: &NetworkConfig) -> bool {
+        NetworkConfig {
+            addresses: self.addresses.clone(),
+            routes: self.routes.clone(),
+            dns: self.dns.clone(),
+            mtu: self.mtu,
+        }
+        .is_equivalent(cfg)
+    }
+
+    fn delete_address(&mut self, addr: &IpNetwork) {
+        debug!("Deleting addr: {addr}");
+        match self.iface.delete_address(addr) {
+            Ok(()) => self.addresses.retain(|a| a != addr),
+            Err(err) => warn!("{err}"),
+        }
+    }
+
     fn apply(&mut self, cfg: &NetworkConfig) -> Result<()> {
         if self.mtu != cfg.mtu {
             debug!("Setting dev up");
             self.iface.set_up(cfg.mtu)?;
             self.mtu = cfg.mtu;
+        }
+
+        for addr in get_diff(&self.addresses, &cfg.addresses) {
+            if cfg.addresses.iter().any(|a| a.ip() == addr.ip()) {
+                self.delete_address(&addr);
+            }
         }
 
         for addr in get_diff(&cfg.addresses, &self.addresses) {
@@ -137,11 +165,7 @@ impl<T: Interface> Device<T> {
         }
 
         for addr in get_diff(&self.addresses, &cfg.addresses) {
-            debug!("Deleting addr: {addr}");
-            match self.iface.delete_address(&addr) {
-                Ok(()) => self.addresses.retain(|a| *a != addr),
-                Err(err) => warn!("{err}"),
-            }
+            self.delete_address(&addr);
         }
 
         for route in get_diff(&cfg.routes, &self.routes) {
@@ -333,10 +357,45 @@ mod tests {
             ["route 10.1.0.0/16", "-dns"]
         );
         assert!(!dev.get_network_info().is_dns_configured);
+        assert!(!dev.is_applied(&cfg));
 
         dev.iface.failing.clear();
         dev.apply(&cfg).unwrap();
         assert_eq!(std::mem::take(&mut dev.iface.calls), ["dns [10.1.0.53]"]);
         assert!(dev.get_network_info().is_dns_configured);
+        assert!(dev.is_applied(&cfg));
+
+        dev.iface.failing = vec!["-route 10.1.0.0/16".to_string()];
+        let cfg = get_config(&["10.0.0.1/32"], &["10.2.0.0/16"], None);
+        dev.apply(&cfg).unwrap();
+        assert!(!dev.is_applied(&cfg));
+
+        dev.iface.failing.clear();
+        dev.iface.calls.clear();
+        dev.apply(&cfg).unwrap();
+        assert_eq!(dev.iface.calls, ["-route 10.1.0.0/16"]);
+        assert!(dev.is_applied(&cfg));
+    }
+
+    #[test]
+    fn test_device_prefix() {
+        let mut dev = Device::new(FakeInterface::default());
+
+        dev.apply(&get_config(&["10.0.0.1/32", "fdee::1/128"], &[], None))
+            .unwrap();
+        dev.iface.calls.clear();
+
+        let cfg = get_config(&["10.0.0.1/24", "fdee::2/128"], &[], None);
+        dev.apply(&cfg).unwrap();
+        assert_eq!(
+            dev.iface.calls,
+            [
+                "-addr 10.0.0.1/32",
+                "addr 10.0.0.1/24",
+                "addr fdee::2/128",
+                "-addr fdee::1/128"
+            ]
+        );
+        assert!(dev.is_applied(&cfg));
     }
 }

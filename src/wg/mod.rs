@@ -358,6 +358,17 @@ impl Runner {
             }
         }
 
+        for (slot, peer) in self.peers.iter_mut().enumerate() {
+            let Some(peer) = peer else {
+                continue;
+            };
+
+            let dropped = peer.retain_queue(|pkt| {
+                IpPacket::parse(pkt).is_some_and(|ip| self.routes.get(&ip.dst) == Some(&slot))
+            });
+            self.tun.stats().add_dropped(dropped as u64);
+        }
+
         self.is_status_stale = true;
 
         if self.slots.is_empty() || self.sock.is_none() {

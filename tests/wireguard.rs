@@ -14,6 +14,7 @@
 
 mod common;
 
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use common::wg::*;
@@ -72,8 +73,7 @@ fn test_wireguard() {
 
     let host = TestHost::new();
     let tun = TunPair::new();
-    host.tun_fd
-        .store(tun.fd(), std::sync::atomic::Ordering::SeqCst);
+    host.tun_fd.store(tun.fd(), Ordering::SeqCst);
 
     let guard = host.new_tunnel();
     let tunnel = guard.id();
@@ -143,8 +143,7 @@ fn test_wireguard() {
 
     // Updating the DNS reconfigures the network interface with a new TUN fd.
     let tun2 = TunPair::new();
-    host.tun_fd
-        .store(tun2.fd(), std::sync::atomic::Ordering::SeqCst);
+    host.tun_fd.store(tun2.fd(), Ordering::SeqCst);
 
     spec.dns_mode = OCTELIUM_DNS_MODE_FULL;
     spec.gateways.remove(1);
@@ -190,8 +189,7 @@ struct TestTunnel {
 fn new_test_tunnel() -> TestTunnel {
     let host = TestHost::new();
     let tun = TunPair::new();
-    host.tun_fd
-        .store(tun.fd(), std::sync::atomic::Ordering::SeqCst);
+    host.tun_fd.store(tun.fd(), Ordering::SeqCst);
     let guard = host.new_tunnel();
 
     TestTunnel { host, tun, guard }
@@ -355,9 +353,7 @@ fn test_wireguard_tun_failure() {
     check_exchange(&rt, &t.tun, &mut gw, [10, 100, 1, 1], b"hello");
 
     let tun2 = TunPair::new();
-    t.host
-        .tun_fd
-        .store(tun2.fd(), std::sync::atomic::Ordering::SeqCst);
+    t.host.tun_fd.store(tun2.fd(), Ordering::SeqCst);
     t.tun.send(b"");
 
     let cfgs = t.host.wait_network_configs(2, TIMEOUT);
@@ -370,4 +366,192 @@ fn test_wireguard_tun_failure() {
         "{states:?}"
     );
     assert_eq!(states.last().unwrap().error, OCTELIUM_OK, "{states:?}");
+}
+
+#[test]
+fn test_wireguard_apply_failure() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let client_secret = [1u8; 32];
+    let mut gw1 = rt.block_on(new_gateway([2u8; 32], client_secret));
+    let mut gw2 = rt.block_on(new_gateway([3u8; 32], client_secret));
+
+    let t = new_test_tunnel();
+    let mut spec = get_config_spec(
+        OCTELIUM_TUNNEL_MODE_WIREGUARD,
+        vec![get_gateway_spec("gw-1", &gw1, &["10.100.1.0/24"])],
+    );
+    spec.key = Some(client_secret);
+    assert_eq!(spec.apply(t.guard.id()), OCTELIUM_OK);
+    check_exchange(&rt, &t.tun, &mut gw1, [10, 100, 1, 1], b"hello");
+
+    t.host
+        .network_result
+        .store(OCTELIUM_ERR_PLATFORM, Ordering::SeqCst);
+    spec.mtu = 1300;
+    assert_eq!(spec.apply(t.guard.id()), OCTELIUM_OK);
+    t.host.wait_error(OCTELIUM_ERR_PLATFORM, TIMEOUT);
+    check_exchange(&rt, &t.tun, &mut gw1, [10, 100, 1, 1], b"after failure");
+
+    t.host.network_result.store(OCTELIUM_OK, Ordering::SeqCst);
+    let n = t.host.network_configs.lock().unwrap().len();
+    spec.mtu = 1280;
+    assert_eq!(spec.apply(t.guard.id()), OCTELIUM_OK);
+    let cfgs = t.host.wait_network_configs(n + 1, TIMEOUT);
+    assert_eq!(cfgs[n].mtu, 1280);
+    t.host.wait_error(OCTELIUM_OK, TIMEOUT);
+
+    t.host
+        .network_result
+        .store(OCTELIUM_ERR_PLATFORM, Ordering::SeqCst);
+    spec.domain = "other.example.com".to_string();
+    spec.addresses = vec![("10.200.0.3/32".to_string(), String::new())];
+    spec.gateways = vec![get_gateway_spec("gw-2", &gw2, &["10.100.1.0/24"])];
+    assert_eq!(spec.apply(t.guard.id()), OCTELIUM_OK);
+    let ev = t.host.wait_error(OCTELIUM_ERR_PLATFORM, TIMEOUT);
+    assert_eq!(ev.state, OCTELIUM_STATE_RECONNECTING, "{ev:?}");
+
+    let pkt = get_ipv4_udp_packet([10, 200, 0, 2], [10, 100, 1, 1], b"dropped");
+    t.tun.send(&pkt);
+    assert!(!rt.block_on(wait_gw_recv(&mut gw2, &pkt, Duration::from_millis(500))));
+    assert_eq!(get_stats(t.guard.id()).connected_gateways, 0);
+
+    let tun2 = TunPair::new();
+    t.host.tun_fd.store(tun2.fd(), Ordering::SeqCst);
+    t.host.network_result.store(OCTELIUM_OK, Ordering::SeqCst);
+    assert_eq!(spec.apply(t.guard.id()), OCTELIUM_OK);
+    t.host.wait_state(OCTELIUM_STATE_CONNECTED, TIMEOUT);
+    check_exchange(&rt, &tun2, &mut gw2, [10, 100, 1, 1], b"gw-2");
+}
+
+#[test]
+fn test_wireguard_queued_packets() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let client_secret = [1u8; 32];
+    let port = free_port();
+    let mut gw2 = rt.block_on(new_gateway([3u8; 32], client_secret));
+
+    let t = new_test_tunnel();
+    let mut spec = get_config_spec(
+        OCTELIUM_TUNNEL_MODE_WIREGUARD,
+        vec![
+            GatewaySpec {
+                wireguard: Some((get_public_key([2u8; 32]), port as i32)),
+                ..get_gateway_spec("gw-1", &gw2, &["10.100.1.0/24", "10.100.3.0/24"])
+            },
+            get_gateway_spec("gw-2", &gw2, &["10.100.2.0/24"]),
+        ],
+    );
+    spec.key = Some(client_secret);
+    assert_eq!(spec.apply(t.guard.id()), OCTELIUM_OK);
+    check_exchange(&rt, &t.tun, &mut gw2, [10, 100, 2, 1], b"hello");
+
+    let moved = get_ipv4_udp_packet([10, 200, 0, 2], [10, 100, 1, 1], b"moved");
+    let kept = get_ipv4_udp_packet([10, 200, 0, 2], [10, 100, 3, 1], b"kept");
+    let tx_packets = get_stats(t.guard.id()).tx_packets;
+    t.tun.send(&moved);
+    t.tun.send(&kept);
+
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while get_stats(t.guard.id()).tx_packets < tx_packets + 2 {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let dropped = get_stats(t.guard.id()).dropped_packets;
+    spec.gateways[0].cidrs.remove(0);
+    spec.gateways[1].cidrs.push("10.100.1.0/24".to_string());
+    assert_eq!(spec.apply(t.guard.id()), OCTELIUM_OK);
+    while get_stats(t.guard.id()).dropped_packets == dropped {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let mut gw1 = rt.block_on(new_gateway_with_opts([2u8; 32], client_secret, None, port));
+    let got = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(20), gw1.out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    assert_eq!(got, kept);
+    assert!(!rt.block_on(wait_gw_recv(&mut gw1, &moved, Duration::from_millis(300))));
+}
+
+#[test]
+fn test_wireguard_duplicate_addresses() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let client_secret = [1u8; 32];
+    let gw = rt.block_on(new_gateway([2u8; 32], client_secret));
+
+    let t = new_test_tunnel();
+    let mut spec = get_config_spec(
+        OCTELIUM_TUNNEL_MODE_WIREGUARD,
+        vec![get_gateway_spec("gw-1", &gw, &["10.100.1.0/24"])],
+    );
+    spec.key = Some(client_secret);
+
+    let addr = |s: &str| (s.to_string(), String::new());
+    spec.addresses = vec![addr("10.200.0.2/32"), addr("10.200.0.2/32")];
+    assert_eq!(spec.apply(t.guard.id()), OCTELIUM_OK);
+    let cfgs = t.host.wait_network_configs(1, TIMEOUT);
+    assert_eq!(cfgs[0].addresses, ["10.200.0.2/32"]);
+
+    spec.addresses[1] = addr("10.200.0.3/32");
+    assert_eq!(spec.apply(t.guard.id()), OCTELIUM_OK);
+    let cfgs = t.host.wait_network_configs(2, TIMEOUT);
+    assert_eq!(cfgs[1].addresses, ["10.200.0.2/32", "10.200.0.3/32"]);
+}
+
+#[test]
+fn test_free_concurrent() {
+    let t = new_test_tunnel();
+    let id = t.guard.id();
+
+    t.host.event_delay_ms.store(300, Ordering::SeqCst);
+    let spec = get_config_spec(OCTELIUM_TUNNEL_MODE_WIREGUARD, Vec::new());
+    assert_eq!(spec.apply(id), OCTELIUM_OK);
+
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while t.host.running_events.load(Ordering::SeqCst) == 0 {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                octelium::capi::octelium_tunnel_free(id);
+                assert_eq!(t.host.running_events.load(Ordering::SeqCst), 0);
+                assert_eq!(set_network_state(id, true, ""), OCTELIUM_ERR_NOT_FOUND);
+            });
+        }
+    });
+}
+
+#[test]
+fn test_wireguard_bind_failure() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let client_secret = [1u8; 32];
+    let mut gw = rt.block_on(new_gateway([2u8; 32], client_secret));
+
+    let t = new_test_tunnel();
+    t.host.protect_result.store(-1, Ordering::SeqCst);
+
+    let mut spec = get_config_spec(
+        OCTELIUM_TUNNEL_MODE_WIREGUARD,
+        vec![get_gateway_spec("gw-1", &gw, &["10.100.1.0/24"])],
+    );
+    spec.key = Some(client_secret);
+    assert_eq!(spec.apply(t.guard.id()), OCTELIUM_OK);
+    t.host.wait_error(OCTELIUM_ERR_PLATFORM, TIMEOUT);
+
+    let states = t.host.get_states();
+    assert!(
+        states.iter().all(|e| e.state == OCTELIUM_STATE_CONNECTING),
+        "{states:?}"
+    );
+
+    t.host.protect_result.store(0, Ordering::SeqCst);
+    t.host.wait_state(OCTELIUM_STATE_CONNECTED, TIMEOUT);
+    check_exchange(&rt, &t.tun, &mut gw, [10, 100, 1, 1], b"hello");
 }

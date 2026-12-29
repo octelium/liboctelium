@@ -101,6 +101,20 @@ unsafe fn get_str(ptr: *const c_char, max_len: usize, name: &str) -> Result<Stri
         .map_err(|_| Error::invalid_argument(format!("The {name} is not valid UTF-8")))
 }
 
+unsafe fn get_message(ptr: *const c_char) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+
+    let n = (0..MAX_STRING_LEN)
+        .find(|n| unsafe { *ptr.add(*n) } == 0)
+        .unwrap_or(MAX_STRING_LEN);
+
+    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), n) };
+
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 unsafe fn get_slice<'a, T>(
     ptr: *const T,
     len: usize,
@@ -548,11 +562,12 @@ pub unsafe extern "C" fn octelium_tunnel_complete_request(
 
         let raw = RawResponse {
             result: resp.result,
-            message: unsafe { get_str(resp.message, MAX_STRING_LEN, "message")? },
+            message: unsafe { get_message(resp.message) },
             tun_fd: resp.tun_fd,
-            access_token: Zeroizing::new(unsafe {
-                get_str(resp.access_token, MAX_ACCESS_TOKEN_LEN, "access token")?
-            }),
+            access_token: unsafe {
+                get_str(resp.access_token, MAX_ACCESS_TOKEN_LEN, "access token")
+            }
+            .map(Zeroizing::new),
         };
 
         t.host().complete_request(request_id, raw)
@@ -595,8 +610,9 @@ pub unsafe extern "C" fn octelium_tunnel_get_stats(
 #[unsafe(no_mangle)]
 pub extern "C" fn octelium_tunnel_free(tunnel: u64) {
     let _ = catch_unwind(|| {
-        if let Some(t) = TUNNELS.delete(tunnel) {
+        if let Some(t) = TUNNELS.get(tunnel) {
             t.close();
+            TUNNELS.delete(tunnel);
         }
     });
 }
@@ -614,6 +630,18 @@ mod tests {
 
         let invalid = [0xffu8 as c_char, 0];
         assert!(unsafe { get_str(invalid.as_ptr(), 4, "s") }.is_err());
+    }
+
+    #[test]
+    fn test_get_message() {
+        assert_eq!(unsafe { get_message(std::ptr::null()) }, "");
+        assert_eq!(unsafe { get_message(c"hello".as_ptr()) }, "hello");
+
+        let invalid = [b'a' as c_char, 0xffu8 as c_char, 0];
+        assert_eq!(unsafe { get_message(invalid.as_ptr()) }, "a\u{fffd}");
+
+        let long = CString::new(vec![b'a'; MAX_STRING_LEN + 1]).unwrap();
+        assert_eq!(unsafe { get_message(long.as_ptr()) }.len(), MAX_STRING_LEN);
     }
 
     #[test]

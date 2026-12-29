@@ -104,7 +104,7 @@ pub struct RawResponse {
     pub result: i32,
     pub message: String,
     pub tun_fd: i32,
-    pub access_token: Zeroizing<String>,
+    pub access_token: Result<Zeroizing<String>>,
 }
 
 enum Message {
@@ -350,24 +350,24 @@ impl Host {
                     Err(err) => (Err(Error::platform(err.message())), Err(err)),
                 }
             }
-            _ => {
-                if resp.access_token.is_empty() {
-                    let err = Error::invalid_argument("The access token is not set");
-                    (Err(Error::platform(err.message())), Err(err))
-                } else {
-                    (
-                        Ok(Response::GetAccessToken {
-                            access_token: resp.access_token,
-                        }),
-                        Ok(()),
-                    )
+            _ => match resp.access_token.and_then(|access_token| {
+                if access_token.is_empty() {
+                    return Err(Error::invalid_argument("The access token is not set"));
                 }
-            }
+                Ok(access_token)
+            }) {
+                Ok(access_token) => (Ok(Response::GetAccessToken { access_token }), Ok(())),
+                Err(err) => (Err(Error::platform(err.message())), Err(err)),
+            },
         };
 
         let _ = pending.tx.send(ret);
 
         result
+    }
+
+    pub fn is_callback(&self) -> bool {
+        IS_PROTECTING_SOCKET.get() || *lock(&self.dispatcher_id) == Some(thread::current().id())
     }
 
     pub fn close(&self) {
@@ -504,6 +504,9 @@ struct RequestGuard<'a> {
 impl Drop for RequestGuard<'_> {
     fn drop(&mut self) {
         lock(&self.host.requests).remove(&self.id);
+        lock(&self.host.queue.mu)
+            .msgs
+            .retain(|m| !matches!(m, Message::Request { id, .. } if *id == self.id));
     }
 }
 
@@ -728,6 +731,86 @@ pub mod tests {
 
         assert!(host.protect_socket(1).is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    unsafe extern "C" fn on_blocking_event(ctx: *mut c_void, _event: *const octelium_event_t) {
+        let is_blocked = unsafe { &*(ctx as *const AtomicBool) };
+        while is_blocked.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_abandoned_request() {
+        let is_blocked = AtomicBool::new(true);
+        let host = Host::new(
+            Callbacks {
+                ctx: &is_blocked as *const AtomicBool as *mut c_void,
+                on_event: on_blocking_event,
+                on_request,
+                protect_socket: None,
+            },
+            LogLevel::Error,
+        )
+        .unwrap();
+
+        host.send_state(State::Connecting, None);
+
+        for _ in 0..4 {
+            let err = host
+                .do_request(Request::GetAccessToken, Duration::from_millis(10))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err.code(), Code::Timeout);
+        }
+
+        let has_request = lock(&host.queue.mu)
+            .msgs
+            .iter()
+            .any(|m| matches!(m, Message::Request { .. }));
+
+        is_blocked.store(false, Ordering::SeqCst);
+        host.close();
+
+        assert!(!has_request);
+        assert!(lock(&host.requests).is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_complete_request() {
+        let host = new_host();
+
+        for access_token in [
+            Ok(Zeroizing::new(String::new())),
+            Err(Error::invalid_argument("The access token is too long")),
+        ] {
+            let mut access_token = Some(access_token);
+            let (ret, _) = tokio::join!(
+                host.do_request(Request::GetAccessToken, Duration::from_secs(5)),
+                async {
+                    let id = *lock(&host.requests).keys().next().unwrap();
+                    let complete = |access_token| {
+                        host.complete_request(
+                            id,
+                            RawResponse {
+                                result: OCTELIUM_OK,
+                                message: String::new(),
+                                tun_fd: -1,
+                                access_token,
+                            },
+                        )
+                    };
+
+                    let err = complete(access_token.take().unwrap()).unwrap_err();
+                    assert_eq!(err.code(), Code::InvalidArgument);
+
+                    let err = complete(Ok(Zeroizing::new("token".to_string()))).unwrap_err();
+                    assert_eq!(err.code(), Code::NotFound);
+                }
+            );
+            assert_eq!(ret.err().unwrap().code(), Code::Platform);
+        }
     }
 
     fn get_queue() -> QueueInner {

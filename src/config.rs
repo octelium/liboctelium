@@ -136,7 +136,7 @@ impl NetworkConfig {
 }
 
 fn is_same_set(a: &[IpNetwork], b: &[IpNetwork]) -> bool {
-    a.len() == b.len() && a.iter().all(|itm| b.contains(itm))
+    a.iter().all(|itm| b.contains(itm)) && b.iter().all(|itm| a.contains(itm))
 }
 
 impl Config {
@@ -205,16 +205,17 @@ impl Config {
 
     pub fn get_network_config(&self) -> Result<NetworkConfig> {
         let mut ret = NetworkConfig {
-            addresses: self
-                .addresses
-                .iter()
-                .filter(|addr| self.is_ip_supported(&addr.ip()))
-                .copied()
-                .collect(),
-            routes: get_routes(
+            addresses: get_unique(
+                self.addresses
+                    .iter()
+                    .filter(|addr| self.is_ip_supported(&addr.ip()))
+                    .copied(),
+            ),
+            routes: get_unique(
                 self.cidrs
                     .iter()
-                    .filter(|cidr| self.is_ip_supported(&cidr.ip())),
+                    .filter(|cidr| self.is_ip_supported(&cidr.ip()))
+                    .map(get_masked),
             ),
             dns: None,
             mtu: self.get_mtu(),
@@ -282,16 +283,19 @@ impl Gateway {
         self.addresses
             .iter()
             .map(|addr| addr.to_canonical())
-            .filter(|addr| !addr.is_unspecified() && !addr.is_multicast())
+            .filter(|addr| !addr.is_unspecified() && !addr.is_multicast() && !is_broadcast(addr))
             .map(|addr| SocketAddr::new(addr, port))
             .collect()
     }
 }
 
-fn get_routes<'a>(arg: impl Iterator<Item = &'a IpNetwork>) -> Vec<IpNetwork> {
+fn is_broadcast(addr: &IpAddr) -> bool {
+    matches!(addr, IpAddr::V4(addr) if addr.is_broadcast())
+}
+
+fn get_unique(arg: impl Iterator<Item = IpNetwork>) -> Vec<IpNetwork> {
     let mut ret: Vec<IpNetwork> = Vec::new();
     for itm in arg {
-        let itm = get_masked(itm);
         if !ret.contains(&itm) {
             ret.push(itm);
         }
@@ -661,6 +665,25 @@ pub mod tests {
         let mut other = cfg.clone();
         other.mtu += 1;
         assert!(!cfg.is_equivalent(&other));
+
+        let mut other = cfg.clone();
+        other.addresses[1] = other.addresses[0];
+        assert!(!cfg.is_equivalent(&other));
+        assert!(!other.is_equivalent(&cfg));
+    }
+
+    #[test]
+    fn test_get_network_config_duplicates() {
+        let mut cfg = get_config();
+        let addr = cfg.addresses[0];
+        cfg.addresses = vec![addr, addr];
+        let cur = cfg.get_network_config().unwrap();
+        assert_eq!(cur.addresses, vec![addr]);
+
+        cfg.addresses[1] = parse_prefix("10.0.0.6/32").unwrap();
+        let ret = cfg.get_network_config().unwrap();
+        assert_eq!(ret.addresses, cfg.addresses);
+        assert!(!cur.is_equivalent(&ret));
     }
 
     #[test]
@@ -679,10 +702,18 @@ pub mod tests {
     #[test]
     fn test_get_wireguard_endpoints() {
         let mut gw = get_config().gateways[0].clone();
-        gw.addresses = ["0.0.0.0", "1.2.3.4", "ff02::1", "::ffff:1.2.3.5", "fdee::1"]
-            .iter()
-            .map(|s| parse_ip(s).unwrap())
-            .collect();
+        gw.addresses = [
+            "0.0.0.0",
+            "1.2.3.4",
+            "ff02::1",
+            "255.255.255.255",
+            "::ffff:255.255.255.255",
+            "::ffff:1.2.3.5",
+            "fdee::1",
+        ]
+        .iter()
+        .map(|s| parse_ip(s).unwrap())
+        .collect();
 
         let ret: Vec<String> = gw
             .get_wireguard_endpoints()

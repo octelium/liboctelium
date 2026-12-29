@@ -48,7 +48,7 @@ fn run(args: &[&str], stdin: &str) {
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap();
+        .unwrap_or_else(|e| panic!("Could not run {}: {e}", args[0]));
     cmd.stdin
         .take()
         .unwrap()
