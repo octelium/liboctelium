@@ -54,9 +54,10 @@ impl SuspendDetector {
     // check returns the time during which the device has been suspended since
     // the last check.
     pub fn check(&mut self) -> Duration {
-        let total = now();
-        let awake = std::time::Instant::now();
+        self.check_at(now(), std::time::Instant::now())
+    }
 
+    fn check_at(&mut self, total: Duration, awake: std::time::Instant) -> Duration {
         let ret = total
             .saturating_sub(self.total)
             .saturating_sub(awake.saturating_duration_since(self.awake));
@@ -86,9 +87,9 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         assert!(d.check() < Duration::from_millis(10));
 
-        d.total = d.total.saturating_sub(Duration::from_secs(60));
-        let ret = d.check();
-        assert!(ret > Duration::from_secs(59), "{ret:?}");
-        assert!(d.check() < Duration::from_millis(10));
+        let total = d.total + Duration::from_secs(80);
+        let awake = d.awake + Duration::from_secs(20);
+        assert_eq!(d.check_at(total, awake), Duration::from_secs(60));
+        assert_eq!(d.check_at(total, awake), Duration::ZERO);
     }
 }
