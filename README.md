@@ -132,6 +132,13 @@ run as root and they temporarily set the routes and the DNS of the machine:
 make test-native
 ```
 
+## Releasing
+
+The tag must match the package version in `Cargo.toml` and `Cargo.lock`. For the first release,
+tag the reviewed commit `v0.4.0`. Pushing the tag runs the Linux and macOS checks and publishes a
+GitHub source release once they pass. The clients build the library from that source with the
+locked dependencies and the C header from the same revision.
+
 ## License
 
 Apache 2.0. The WireGuard state machine, [GotaTun](https://github.com/mullvad/gotatun), is
