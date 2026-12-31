@@ -14,53 +14,122 @@
 
 use std::time::Duration;
 
+#[cfg(windows)]
+use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+#[cfg(windows)]
+use windows_sys::Win32::System::WindowsProgramming::{
+    QueryInterruptTimePrecise, QueryUnbiasedInterruptTimePrecise,
+};
+
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 const CLOCK_ID: libc::clockid_t = libc::CLOCK_MONOTONIC;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const CLOCK_ID: libc::clockid_t = libc::CLOCK_BOOTTIME;
-#[cfg(not(any(
-    target_os = "ios",
-    target_os = "macos",
-    target_os = "linux",
-    target_os = "android"
-)))]
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "android"
+    ))
+))]
 const CLOCK_ID: libc::clockid_t = libc::CLOCK_MONOTONIC;
 
-// now returns the monotonic time that, unlike std::time::Instant, also
-// includes the time during which the device is suspended.
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+const AWAKE_CLOCK_ID: libc::clockid_t = libc::CLOCK_UPTIME_RAW;
+#[cfg(all(unix, not(any(target_os = "ios", target_os = "macos"))))]
+const AWAKE_CLOCK_ID: libc::clockid_t = libc::CLOCK_MONOTONIC;
+
+// now returns the monotonic time that, unlike std::time::Instant on most of the
+// platforms, also includes the time during which the device is suspended.
+#[cfg(unix)]
 pub fn now() -> Duration {
+    get_time(CLOCK_ID)
+}
+
+#[cfg(windows)]
+pub fn now() -> Duration {
+    get_time(QueryInterruptTimePrecise)
+}
+
+#[cfg(unix)]
+fn get_awake_time() -> Duration {
+    get_time(AWAKE_CLOCK_ID)
+}
+
+#[cfg(windows)]
+fn get_awake_time() -> Duration {
+    get_time(QueryUnbiasedInterruptTimePrecise)
+}
+
+#[cfg(unix)]
+fn get_time(id: libc::clockid_t) -> Duration {
     let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
-    if unsafe { libc::clock_gettime(CLOCK_ID, &mut ts) } != 0 {
+    if unsafe { libc::clock_gettime(id, &mut ts) } != 0 {
         return Duration::ZERO;
     }
 
     Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
 }
 
+#[cfg(windows)]
+fn get_time(query: unsafe extern "system" fn(*mut u64)) -> Duration {
+    const UNITS_PER_SECOND: u64 = 10_000_000;
+
+    let mut ret = 0u64;
+    unsafe { query(&mut ret) };
+
+    Duration::new(
+        ret / UNITS_PER_SECOND,
+        (ret % UNITS_PER_SECOND) as u32 * 100,
+    )
+}
+
+#[cfg(windows)]
+pub struct TimerResolution;
+
+#[cfg(windows)]
+impl TimerResolution {
+    const PERIOD_MS: u32 = 1;
+
+    pub fn new() -> TimerResolution {
+        unsafe { timeBeginPeriod(TimerResolution::PERIOD_MS) };
+        TimerResolution
+    }
+}
+
+#[cfg(windows)]
+impl Drop for TimerResolution {
+    fn drop(&mut self) {
+        unsafe { timeEndPeriod(TimerResolution::PERIOD_MS) };
+    }
+}
+
 // SuspendDetector measures for how long the device has been suspended.
 pub struct SuspendDetector {
     total: Duration,
-    awake: std::time::Instant,
+    awake: Duration,
 }
 
 impl SuspendDetector {
     pub fn new() -> SuspendDetector {
         SuspendDetector {
             total: now(),
-            awake: std::time::Instant::now(),
+            awake: get_awake_time(),
         }
     }
 
     // check returns the time during which the device has been suspended since
     // the last check.
     pub fn check(&mut self) -> Duration {
-        self.check_at(now(), std::time::Instant::now())
+        self.check_at(now(), get_awake_time())
     }
 
-    fn check_at(&mut self, total: Duration, awake: std::time::Instant) -> Duration {
+    fn check_at(&mut self, total: Duration, awake: Duration) -> Duration {
         let ret = total
             .saturating_sub(self.total)
-            .saturating_sub(awake.saturating_duration_since(self.awake));
+            .saturating_sub(awake.saturating_sub(self.awake));
 
         self.total = total;
         self.awake = awake;
@@ -79,6 +148,24 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         let b = now();
         assert!(b - a >= Duration::from_millis(5));
+
+        let a = get_awake_time();
+        std::thread::sleep(Duration::from_millis(5));
+        let b = get_awake_time();
+        assert!(b - a >= Duration::from_millis(5));
+        assert!(b <= now());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn test_timer_resolution() {
+        let _resolution = TimerResolution::new();
+
+        let start = std::time::Instant::now();
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(start.elapsed() < Duration::from_millis(500));
     }
 
     #[test]

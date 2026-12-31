@@ -73,9 +73,54 @@ jobs:
           otool -D liboctelium.dylib | grep -qx '@rpath/liboctelium.dylib'
           nm -gU liboctelium.dylib | grep -q ' _octelium_tunnel_new$'
 
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            arch: amd64
+          - runner: windows-2025
+            arch: amd64
+          - runner: windows-11-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update
+          rustup default stable
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - name: Install Wintun
+        shell: bash
+        env:
+          WINTUN_SHA256: 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51
+        run: |
+          set -euo pipefail
+          curl --fail --show-error --location --retry 3 --output wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
+          echo "$WINTUN_SHA256  wintun.zip" | sha256sum --check --strict
+          "$SYSTEMROOT/System32/tar.exe" -xf wintun.zip
+          cp "wintun/bin/${{ matrix.arch }}/wintun.dll" target/debug/deps/
+      - run: cargo test --locked --test native_windows -- --ignored --test-threads=1
+      - name: Build the shared library
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --lib
+          test -f target/release/octelium.dll
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, macos]
+    needs: [linux, macos, windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

@@ -114,6 +114,7 @@ fn get_signatures() -> Vec<(&'static str, &'static str)> {
         octelium_tunnel_get_stats: octelium_tunnel_get_stats_fn =>
             "int32_t (*)(uint64_t, octelium_stats_t *)",
         octelium_tunnel_free: octelium_tunnel_free_fn => "void (*)(uint64_t)",
+        octelium_cleanup: octelium_cleanup_fn => "int32_t (*)(void)",
     )
 }
 
@@ -123,7 +124,7 @@ const CALLBACKS: [(&str, &str); 5] = [
         "on_request",
         "void (*)(void *, uint64_t, const octelium_request_t *)",
     ),
-    ("protect_socket", "int32_t (*)(void *, int32_t)"),
+    ("protect_socket", "int32_t (*)(void *, intptr_t)"),
     ("read_packets", "void (*)(void *)"),
     (
         "write_packets",
@@ -193,11 +194,12 @@ fn test_c_layout() {
     let dir = std::env::temp_dir().join(format!("octelium-abi-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let src_path = dir.join("layout.c");
-    let bin_path = dir.join("layout");
+    let bin_path = dir.join(format!("layout{}", std::env::consts::EXE_SUFFIX));
     std::fs::write(&src_path, src).unwrap();
 
     let include = concat!(env!("CARGO_MANIFEST_DIR"), "/include");
-    let out = Command::new(std::env::var("CC").unwrap_or_else(|_| "cc".to_string()))
+    let cc = if cfg!(windows) { "clang" } else { "cc" };
+    let out = Command::new(std::env::var("CC").unwrap_or_else(|_| cc.to_string()))
         .args(["-std=c11", "-Wall", "-Werror", "-I", include, "-o"])
         .arg(&bin_path)
         .arg(&src_path)
@@ -235,10 +237,21 @@ fn test_version() {
     assert_eq!(version.to_str().unwrap(), env!("CARGO_PKG_VERSION"));
 }
 
+#[cfg(unix)]
+#[test]
+fn test_cleanup() {
+    assert_eq!(octelium_cleanup(), OCTELIUM_OK);
+    assert_eq!(get_last_error(), "");
+}
+
 #[test]
 fn test_tunnel_new() {
     let host = TestHost::new();
-    let opts = host.get_opts();
+    let opts = octelium_tunnel_opts_t {
+        read_packets: None,
+        write_packets: None,
+        ..host.get_opts()
+    };
     let mut tunnel = 7;
 
     let ret =
@@ -477,7 +490,11 @@ fn test_platform_failure() {
     let host = TestHost::new();
     host.tun_fd.store(-1, Ordering::SeqCst);
 
-    let guard = host.new_tunnel();
+    let guard = host.new_tunnel_with_opts(&octelium_tunnel_opts_t {
+        read_packets: None,
+        write_packets: None,
+        ..host.get_opts()
+    });
     let tunnel = guard.id();
 
     assert_eq!(
@@ -495,14 +512,17 @@ fn test_platform_failure() {
     assert_eq!(st.state, OCTELIUM_STATE_FAILED);
 
     // The host retries with a valid TUN file descriptor.
-    let tun = TunPair::new();
-    host.tun_fd.store(tun.fd(), Ordering::SeqCst);
+    #[cfg(unix)]
+    {
+        let tun = TunPair::new();
+        host.set_tun(&tun);
 
-    let revision = get_valid_spec().apply_revision(tunnel);
-    let ev = host.wait_revision(revision, TIMEOUT);
-    assert_eq!(ev.state, OCTELIUM_STATE_CONNECTING, "{ev:?}");
-    assert_eq!(ev.error, OCTELIUM_OK, "{ev:?}");
-    assert_eq!(get_stats(tunnel).revision, revision);
+        let revision = get_valid_spec().apply_revision(tunnel);
+        let ev = host.wait_revision(revision, TIMEOUT);
+        assert_eq!(ev.state, OCTELIUM_STATE_CONNECTING, "{ev:?}");
+        assert_eq!(ev.error, OCTELIUM_OK, "{ev:?}");
+        assert_eq!(get_stats(tunnel).revision, revision);
+    }
 
     let pkt = octelium_packet_t {
         data: std::ptr::null(),

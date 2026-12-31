@@ -18,12 +18,15 @@ mod command;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod native;
 #[cfg(target_os = "linux")]
 mod netlink;
+#[cfg(windows)]
+mod nrpt;
+#[cfg(windows)]
+mod windows;
 
-use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,6 +36,7 @@ use tracing::debug;
 use crate::config::NetworkConfig;
 use crate::errors::{Error, Result};
 use crate::host::{Host, Request, Response};
+use crate::tun::TunHandle;
 
 const PLATFORM_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -57,11 +61,11 @@ pub struct NetworkInfo {
 }
 
 // Platform configures the OS network interface of the tunnel. apply returns
-// a new TUN file descriptor whenever the interface has been (re)created.
+// a new TUN handle whenever the interface has been (re)created.
 pub enum Platform {
     Host(HostPlatform),
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    Native(native::NativePlatform),
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    Native(Box<native::NativePlatform>),
 }
 
 impl Platform {
@@ -80,16 +84,16 @@ impl Platform {
                 }))
             }
             PlatformMode::Native => {
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 {
                     let _ = host;
-                    Ok(Platform::Native(native::NativePlatform::new(
+                    Ok(Platform::Native(Box::new(native::NativePlatform::new(
                         device_name,
                         cancel,
-                    )?))
+                    )?)))
                 }
 
-                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
                 {
                     let _ = (host, device_name, cancel);
                     Err(Error::unsupported(
@@ -100,10 +104,10 @@ impl Platform {
         }
     }
 
-    pub async fn apply(&mut self, cfg: &NetworkConfig) -> Result<Option<OwnedFd>> {
+    pub async fn apply(&mut self, cfg: &NetworkConfig) -> Result<Option<TunHandle>> {
         match self {
             Platform::Host(p) => p.apply(cfg).await,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Platform::Native(p) => tokio::task::block_in_place(|| p.apply(cfg)),
         }
     }
@@ -114,7 +118,7 @@ impl Platform {
                 let _ = cfg;
                 true
             }
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Platform::Native(p) => p.is_applied(cfg),
         }
     }
@@ -122,7 +126,7 @@ impl Platform {
     pub fn get_network_info(&self) -> Option<NetworkInfo> {
         match self {
             Platform::Host(_) => None,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Platform::Native(p) => p.get_network_info(),
         }
     }
@@ -131,10 +135,20 @@ impl Platform {
     pub fn reset(&mut self) {
         match self {
             Platform::Host(_) => {}
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Platform::Native(p) => tokio::task::block_in_place(|| p.reset()),
         }
     }
+}
+
+#[cfg(windows)]
+pub fn cleanup() -> Result<()> {
+    windows::cleanup()
+}
+
+#[cfg(not(windows))]
+pub fn cleanup() -> Result<()> {
+    Ok(())
 }
 
 pub struct HostPlatform {
@@ -143,7 +157,7 @@ pub struct HostPlatform {
 }
 
 impl HostPlatform {
-    async fn apply(&mut self, cfg: &NetworkConfig) -> Result<Option<OwnedFd>> {
+    async fn apply(&mut self, cfg: &NetworkConfig) -> Result<Option<TunHandle>> {
         self.generation += 1;
 
         debug!(
@@ -172,7 +186,7 @@ impl HostPlatform {
             })?;
 
         match resp {
-            Response::ApplyNetworkConfig { tun_fd } => Ok(tun_fd),
+            Response::ApplyNetworkConfig { tun } => Ok(tun),
             _ => Err(Error::internal("Invalid response type")),
         }
     }

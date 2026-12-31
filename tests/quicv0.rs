@@ -221,7 +221,7 @@ fn test_quicv0() {
     *host.access_token.lock().unwrap() = ACCESS_TOKEN.to_string();
 
     let tun = TunPair::new();
-    host.tun_fd.store(tun.fd(), Ordering::SeqCst);
+    host.set_tun(&tun);
 
     let guard = host.new_insecure_tunnel();
     let tunnel = guard.id();
@@ -449,7 +449,7 @@ fn test_quicv0_fragmentation() {
     let host = TestHost::new();
     *host.access_token.lock().unwrap() = ACCESS_TOKEN.to_string();
     let tun = TunPair::new();
-    host.tun_fd.store(tun.fd(), Ordering::SeqCst);
+    host.set_tun(&tun);
     let guard = host.new_insecure_tunnel();
 
     let spec = get_config_spec(
@@ -512,7 +512,7 @@ fn test_quicv0_mtu() {
 
     let host = TestHost::new();
     let tun = TunPair::new();
-    host.tun_fd.store(tun.fd(), Ordering::SeqCst);
+    host.set_tun(&tun);
     let guard = host.new_insecure_tunnel();
 
     let spec = get_config_spec(
@@ -538,7 +538,7 @@ fn test_quicv0_access_token() {
     let host = TestHost::new();
     *host.access_token.lock().unwrap() = ACCESS_TOKEN.to_string();
     let tun = TunPair::new();
-    host.tun_fd.store(tun.fd(), Ordering::SeqCst);
+    host.set_tun(&tun);
     let guard = host.new_insecure_tunnel();
 
     let specs = gws
@@ -574,7 +574,7 @@ fn test_quicv0_tls() {
         let host = TestHost::new();
         *host.access_token.lock().unwrap() = ACCESS_TOKEN.to_string();
         let tun = TunPair::new();
-        host.tun_fd.store(tun.fd(), Ordering::SeqCst);
+        host.set_tun(&tun);
 
         let root_certs = std::ffi::CString::new(root_certs).unwrap();
         let guard = host.new_tunnel_with_opts(&octelium_tunnel_opts_t {

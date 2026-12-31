@@ -65,7 +65,7 @@ extern "C" {
 // value is added. The host passes the version it is built against to
 // octelium_tunnel_new which rejects a different major version and a newer minor
 // version.
-#define OCTELIUM_ABI_VERSION_MAJOR 4
+#define OCTELIUM_ABI_VERSION_MAJOR 5
 #define OCTELIUM_ABI_VERSION_MINOR 0
 #define OCTELIUM_ABI_VERSION ((OCTELIUM_ABI_VERSION_MAJOR << 16) | OCTELIUM_ABI_VERSION_MINOR)
 
@@ -90,8 +90,10 @@ enum {
 	OCTELIUM_PLATFORM_HOST = 0,
 	// NATIVE means that liboctelium creates and configures the OS network
 	// interface by itself including its addresses, routes and DNS. The process
-	// must be privileged (i.e. CAP_NET_ADMIN on Linux and root on macOS). It is
-	// currently only supported on Linux and macOS.
+	// must be privileged (i.e. CAP_NET_ADMIN on Linux, root on macOS and an
+	// administrator or LocalSystem on Windows). On Windows, wintun.dll must be in
+	// the directory of the liboctelium library or in that of the application. It
+	// is currently only supported on Linux, macOS and Windows 10 and later.
 	OCTELIUM_PLATFORM_NATIVE = 1,
 };
 
@@ -341,7 +343,8 @@ typedef struct {
 	// exchanged via read_packets and write_packets and it is required
 	// otherwise. A descriptor that is not a utun interface is supposed to be a
 	// TUN device or a datagram socket that carries the IP packets without any
-	// prefix.
+	// prefix. It is not supported on Windows where the packets can only be
+	// exchanged via read_packets and write_packets.
 	int32_t tun_fd;
 	// AccessToken is the current short-lived Cluster access token of an
 	// OCTELIUM_REQUEST_GET_ACCESS_TOKEN request. Its length is limited to 4093
@@ -420,9 +423,9 @@ typedef void (*octelium_request_fn)(void *ctx, uint64_t request_id,
 	const octelium_request_t *request);
 
 // octelium_protect_socket_fn excludes a transport socket from the tunnel
-// before it is used (i.e. VpnService.protect on Android). It returns zero on
-// success.
-typedef int32_t (*octelium_protect_socket_fn)(void *ctx, int32_t fd);
+// before it is used (i.e. VpnService.protect on Android). The socket is a file
+// descriptor or a SOCKET on Windows. It returns zero on success.
+typedef int32_t (*octelium_protect_socket_fn)(void *ctx, intptr_t socket);
 
 // octelium_read_packets_fn asks the host to read the next packets of the tunnel
 // interface (i.e. NEPacketTunnelFlow.readPackets on iOS and macOS). The host
@@ -453,9 +456,11 @@ typedef struct {
 	uint32_t platform;
 	uint32_t log_level;
 	// DeviceName is the name of the tunnel interface in the NATIVE platform
-	// mode. It defaults to "octelium" on Linux. On macOS, it must be either
-	// "utunN" or "utun", which is the default, in which case the OS chooses its
-	// number. The actual name is reported via OCTELIUM_EVENT_NETWORK.
+	// mode. It defaults to "octelium" on Linux and Windows. On macOS, it must be
+	// either "utunN" or "utun", which is the default, in which case the OS
+	// chooses its number. The tunnels that exist at the same time on Windows must
+	// have different names. The actual name is reported via
+	// OCTELIUM_EVENT_NETWORK.
 	const char *device_name;
 	// RootCerts are optional PEM-encoded CA certificates that the QUICv0
 	// Gateways are verified against in addition to those of the OS or to the
@@ -511,6 +516,8 @@ int32_t octelium_tunnel_get_stats(uint64_t tunnel, octelium_stats_t *stats);
 // abandons all the pending requests. In the NATIVE platform mode, it also
 // removes the tunnel interface and reverts the DNS configuration.
 void octelium_tunnel_free(uint64_t tunnel);
+
+int32_t octelium_cleanup(void);
 
 #ifdef __cplusplus
 }

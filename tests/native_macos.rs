@@ -89,10 +89,7 @@ fn test_native_macos() {
     let mut gw = rt.block_on(new_gateway([2u8; 32], client_secret));
 
     let host = TestHost::new();
-    let guard = host.new_tunnel_with_opts(&octelium_tunnel_opts_t {
-        platform: OCTELIUM_PLATFORM_NATIVE,
-        ..host.get_opts()
-    });
+    let guard = host.new_tunnel_with_opts(&host.get_native_opts());
     let tunnel = guard.id();
 
     let mut spec = get_native_config_spec(&gw, client_secret);
@@ -187,9 +184,8 @@ fn test_native_macos_device_name() {
         octelium::capi::octelium_tunnel_new(
             OCTELIUM_ABI_VERSION,
             &octelium_tunnel_opts_t {
-                platform: OCTELIUM_PLATFORM_NATIVE,
                 device_name: c"octelium".as_ptr(),
-                ..host.get_opts()
+                ..host.get_native_opts()
             },
             &mut tunnel,
         )

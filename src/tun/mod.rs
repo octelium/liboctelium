@@ -14,23 +14,32 @@
 
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 mod darwin;
+#[cfg(unix)]
+mod fd;
 mod flow;
+#[cfg(windows)]
+mod wintun;
 
 #[cfg(target_os = "macos")]
 pub use darwin::create_utun;
+#[cfg(unix)]
+pub use fd::TunHandle;
 pub use flow::Flow;
+#[cfg(windows)]
+pub use wintun::TunHandle;
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use tokio::io::Interest;
-use tokio::io::unix::AsyncFd;
 use tokio::sync::watch;
 use tracing::{debug, warn};
+
+#[cfg(unix)]
+use fd::{OSTun, is_closed_err};
+#[cfg(windows)]
+use wintun::{OSTun, is_closed_err};
 
 use crate::errors::{Error, Result};
 use crate::stats::Stats;
@@ -44,23 +53,12 @@ const IPV6_VERSION: u8 = 6;
 const IPV4_HDR_LEN: usize = 20;
 const IPV6_HDR_LEN: usize = 40;
 
-// Darwin utun interfaces prefix every packet with its 4-byte address family.
-const PI_LEN: usize = 4;
-
-// A packet is dropped if the TUN interface does not accept it in time.
-const WRITE_TIMEOUT: Duration = Duration::from_millis(50);
-
 pub const MAX_WRITE_PACKETS: usize = 64;
 
-struct TunFd {
-    fd: AsyncFd<OwnedFd>,
-    has_pi: bool,
-    is_stalled: AtomicBool,
-}
-
 enum TunIO {
-    Fd(TunFd),
+    OS(OSTun),
     Flow(Arc<Flow>),
+    Released,
 }
 
 struct TunDev {
@@ -75,10 +73,10 @@ struct TunInner {
     stats: Arc<Stats>,
 }
 
-// Tun is a TUN interface whose file descriptor can be swapped whenever the
-// host establishes the tunnel interface again (e.g. VpnService.Builder on
-// Android creates a new interface upon every reconfiguration). Every reader
-// keeps its own view of the current file descriptor.
+// Tun is a TUN interface whose handle can be swapped whenever the host
+// establishes the tunnel interface again (e.g. VpnService.Builder on Android
+// creates a new interface upon every reconfiguration). Every reader keeps its
+// own view of the current handle.
 pub struct Tun {
     inner: Arc<TunInner>,
     dev_rx: watch::Receiver<Option<Arc<TunDev>>>,
@@ -104,97 +102,29 @@ impl Clone for Tun {
     }
 }
 
-impl TunFd {
-    fn new(fd: OwnedFd) -> Result<TunFd> {
-        set_nonblocking(fd.as_raw_fd()).map_err(|e| {
-            Error::platform(format!("Could not set the TUN device as non-blocking: {e}"))
-        })?;
-
-        let fd = AsyncFd::with_interest(fd, Interest::READABLE | Interest::WRITABLE)
-            .map_err(|e| Error::platform(format!("Could not register the TUN device: {e}")))?;
-
-        let has_pi = has_packet_info(fd.get_ref().as_raw_fd());
-
-        Ok(TunFd {
-            fd,
-            has_pi,
-            is_stalled: AtomicBool::new(false),
-        })
-    }
-
-    fn try_read(&self, buf: &mut [u8]) -> io::Result<usize> {
-        self.fd.try_io(Interest::READABLE, |fd| {
-            read_packet(fd.as_raw_fd(), buf, self.has_pi)
-        })
-    }
-
-    async fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            let mut guard = self.fd.readable().await?;
-            match guard.try_io(|fd| read_packet(fd.get_ref().as_raw_fd(), buf, self.has_pi)) {
-                Ok(ret) => return ret,
-                Err(_would_block) => continue,
-            }
-        }
-    }
-
-    fn try_write(&self, pkt: &[u8]) -> io::Result<()> {
-        self.fd.try_io(Interest::WRITABLE, |fd| {
-            write_packet(fd.as_raw_fd(), pkt, self.has_pi)
-        })
-    }
-
-    async fn write(&self, pkt: &[u8]) -> io::Result<()> {
-        match self.try_write(pkt) {
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                if self.is_stalled.load(Ordering::Relaxed) {
-                    return Err(err);
-                }
-            }
-            ret => {
-                self.is_stalled.store(false, Ordering::Relaxed);
-                return ret;
-            }
-        }
-
-        tokio::time::timeout(WRITE_TIMEOUT, async {
-            loop {
-                let mut guard = self.fd.writable().await?;
-                match guard.try_io(|fd| write_packet(fd.get_ref().as_raw_fd(), pkt, self.has_pi)) {
-                    Ok(ret) => return ret,
-                    Err(_would_block) => continue,
-                }
-            }
-        })
-        .await
-        .unwrap_or_else(|_| {
-            self.is_stalled.store(true, Ordering::Relaxed);
-            Err(io::ErrorKind::TimedOut.into())
-        })
-    }
-}
-
 impl TunIO {
     fn try_read(&self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
-            TunIO::Fd(fd) => fd.try_read(buf),
+            TunIO::OS(tun) => tun.try_read(buf),
             TunIO::Flow(flow) => flow
                 .try_read(buf)
                 .ok_or_else(|| io::ErrorKind::WouldBlock.into()),
+            TunIO::Released => Err(io::ErrorKind::WouldBlock.into()),
         }
     }
 
     async fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
-            TunIO::Fd(fd) => fd.read(buf).await,
+            TunIO::OS(tun) => tun.read(buf).await,
             TunIO::Flow(flow) => Ok(flow.read(buf).await),
+            TunIO::Released => std::future::pending().await,
         }
     }
 }
 
 impl Tun {
-    pub fn new(fd: OwnedFd, stats: Arc<Stats>) -> Result<Tun> {
-        Ok(Tun::from_io(TunIO::Fd(TunFd::new(fd)?), stats))
+    pub fn new(handle: TunHandle, stats: Arc<Stats>) -> Result<Tun> {
+        Ok(Tun::from_io(TunIO::OS(OSTun::new(handle)?), stats))
     }
 
     pub fn from_flow(flow: Arc<Flow>, stats: Arc<Stats>) -> Tun {
@@ -226,11 +156,11 @@ impl Tun {
         }
     }
 
-    pub fn swap(&self, fd: OwnedFd) -> Result<()> {
+    pub fn swap(&self, handle: TunHandle) -> Result<()> {
         let id = self.inner.cur_id.load(Ordering::Acquire) + 1;
         let dev = Arc::new(TunDev {
             id,
-            io: TunIO::Fd(TunFd::new(fd)?),
+            io: TunIO::OS(OSTun::new(handle)?),
         });
 
         let mut ret = Ok(());
@@ -246,6 +176,19 @@ impl Tun {
         ret
     }
 
+    pub fn release(&self) {
+        self.inner.dev_tx.send_if_modified(|cur| match cur {
+            Some(dev) => {
+                *cur = Some(Arc::new(TunDev {
+                    id: dev.id,
+                    io: TunIO::Released,
+                }));
+                true
+            }
+            None => false,
+        });
+    }
+
     pub fn close(&self) {
         self.inner.dev_tx.send_replace(None);
     }
@@ -254,8 +197,8 @@ impl Tun {
         &self.inner.stats
     }
 
-    // wait_failed waits until the current file descriptor is no longer usable
-    // (e.g. the interface has been removed).
+    // wait_failed waits until the current device is no longer usable (e.g. the
+    // interface has been removed).
     pub async fn wait_failed(&self) {
         let mut rx = self.inner.failed_tx.subscribe();
         let is_closed = rx
@@ -341,9 +284,9 @@ impl Tun {
         let stats = &self.inner.stats;
 
         match &cur.io {
-            TunIO::Fd(fd) => {
+            TunIO::OS(tun) => {
                 for (pkt, len) in pkts {
-                    match fd.write(&pkt.as_ref()[..*len]).await {
+                    match tun.write(&pkt.as_ref()[..*len]).await {
                         Ok(()) => stats.add_rx(*len),
                         Err(e) => {
                             stats.add_rx_dropped(1);
@@ -360,31 +303,11 @@ impl Tun {
                 Ok(()) => pkts.iter().for_each(|(_, len)| stats.add_rx(*len)),
                 Err(_) => return Err(get_closed_err()),
             },
+            TunIO::Released => stats.add_rx_dropped(pkts.len() as u64),
         }
 
         Ok(())
     }
-}
-
-fn is_closed_err(err: &io::Error) -> bool {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    if err.raw_os_error() == Some(libc::EBADFD) {
-        return true;
-    }
-
-    matches!(
-        err.raw_os_error(),
-        Some(
-            libc::EBADF
-                | libc::ENXIO
-                | libc::ENODEV
-                | libc::EPIPE
-                | libc::ENOTCONN
-                | libc::EDESTADDRREQ
-                | libc::ECONNREFUSED
-                | libc::ECONNRESET
-        )
-    )
 }
 
 fn get_closed_err() -> io::Error {
@@ -436,16 +359,6 @@ impl IpPacket {
     }
 }
 
-#[cfg(any(target_os = "ios", target_os = "macos"))]
-fn has_packet_info(fd: RawFd) -> bool {
-    darwin::is_utun(fd)
-}
-
-#[cfg(not(any(target_os = "ios", target_os = "macos")))]
-fn has_packet_info(_fd: RawFd) -> bool {
-    false
-}
-
 fn get_ip_version(pkt: &[u8]) -> Option<u8> {
     match pkt.first()? >> 4 {
         IPV4_VERSION => Some(IPV4_VERSION),
@@ -454,103 +367,9 @@ fn get_ip_version(pkt: &[u8]) -> Option<u8> {
     }
 }
 
-fn set_nonblocking(fd: RawFd) -> io::Result<()> {
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    if flags & libc::O_NONBLOCK != 0 {
-        return Ok(());
-    }
-
-    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    Ok(())
-}
-
-fn read_packet(fd: RawFd, buf: &mut [u8], has_pi: bool) -> io::Result<usize> {
-    if !has_pi {
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        return Ok(n as usize);
-    }
-
-    let mut hdr = [0u8; PI_LEN];
-    let iov = [
-        libc::iovec {
-            iov_base: hdr.as_mut_ptr() as *mut libc::c_void,
-            iov_len: PI_LEN,
-        },
-        libc::iovec {
-            iov_base: buf.as_mut_ptr() as *mut libc::c_void,
-            iov_len: buf.len(),
-        },
-    ];
-
-    let n = unsafe { libc::readv(fd, iov.as_ptr(), iov.len() as libc::c_int) };
-    if n < 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    Ok((n as usize).saturating_sub(PI_LEN))
-}
-
-fn write_packet(fd: RawFd, pkt: &[u8], has_pi: bool) -> io::Result<()> {
-    let n = if !has_pi {
-        unsafe { libc::write(fd, pkt.as_ptr() as *const libc::c_void, pkt.len()) }
-    } else {
-        let family = match get_ip_version(pkt) {
-            Some(IPV6_VERSION) => libc::AF_INET6,
-            Some(_) => libc::AF_INET,
-            None => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Invalid IP packet",
-                ));
-            }
-        };
-
-        let hdr = (family as u32).to_be_bytes();
-        let iov = [
-            libc::iovec {
-                iov_base: hdr.as_ptr() as *mut libc::c_void,
-                iov_len: PI_LEN,
-            },
-            libc::iovec {
-                iov_base: pkt.as_ptr() as *mut libc::c_void,
-                iov_len: pkt.len(),
-            },
-        ];
-
-        unsafe { libc::writev(fd, iov.as_ptr(), iov.len() as libc::c_int) }
-    };
-
-    if n < 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    let len = if has_pi {
-        pkt.len() + PI_LEN
-    } else {
-        pkt.len()
-    };
-    if n as usize != len {
-        return Err(io::ErrorKind::WriteZero.into());
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    use std::os::unix::net::UnixDatagram;
 
     #[test]
     fn test_parse_ip_packet() {
@@ -592,149 +411,5 @@ mod tests {
 
         assert_eq!(IpPacket::parse(&[0x10; 40]), None);
         assert_eq!(IpPacket::parse(&[]), None);
-    }
-
-    #[tokio::test]
-    async fn test_tun() {
-        const TIMEOUT: Duration = Duration::from_secs(5);
-
-        let (a, os_a) = UnixDatagram::pair().unwrap();
-        let mut tun = Tun::new(a.into(), Arc::new(Stats::default())).unwrap();
-        let mut buf = [0u8; PACKET_BUF_SIZE];
-
-        os_a.send(b"one").unwrap();
-        os_a.send(b"two").unwrap();
-        assert_eq!(tun.read(&mut buf).await.unwrap(), 3);
-        assert_eq!(&buf[..3], b"one");
-        assert_eq!(tun.try_read(&mut buf), Some(3));
-        assert_eq!(&buf[..3], b"two");
-        assert_eq!(tun.try_read(&mut buf), None);
-
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), tun.wait_failed())
-                .await
-                .is_err()
-        );
-
-        #[cfg(not(any(target_os = "ios", target_os = "macos")))]
-        os_a.send(b"").unwrap();
-        let mut reader = tun.clone();
-        let handle = tokio::spawn(async move {
-            let mut buf = [0u8; PACKET_BUF_SIZE];
-            let n = reader.read(&mut buf).await?;
-            Ok::<_, io::Error>(buf[..n].to_vec())
-        });
-        #[cfg(not(any(target_os = "ios", target_os = "macos")))]
-        tokio::time::timeout(TIMEOUT, tun.wait_failed())
-            .await
-            .unwrap();
-
-        let (b, os_b) = UnixDatagram::pair().unwrap();
-        tun.swap(b.into()).unwrap();
-        os_b.send(b"three").unwrap();
-        let ret = tokio::time::timeout(TIMEOUT, handle).await.unwrap();
-        assert_eq!(ret.unwrap().unwrap(), b"three");
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), tun.wait_failed())
-                .await
-                .is_err()
-        );
-
-        tun.close();
-        assert!(tun.read(&mut buf).await.is_err());
-        assert!(tun.write(&[(b"x", 1)]).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_tun_swap() {
-        let (a, os_a) = UnixDatagram::pair().unwrap();
-        let tun = Tun::new(a.into(), Arc::new(Stats::default())).unwrap();
-        let writer = tun.clone();
-        let mut reader = tun.clone();
-        let mut buf = [0u8; PACKET_BUF_SIZE];
-
-        os_a.send(b"one").unwrap();
-        assert_eq!(reader.read(&mut buf).await.unwrap(), 3);
-        writer.write(&[(b"two", 3)]).await.unwrap();
-        assert_eq!(os_a.recv(&mut buf).unwrap(), 3);
-
-        let (b, os_b) = UnixDatagram::pair().unwrap();
-        tun.swap(b.into()).unwrap();
-        os_b.send(b"three").unwrap();
-        assert_eq!(reader.read(&mut buf).await.unwrap(), 5);
-        assert!(os_a.send(b"x").is_err());
-
-        writer.write(&[(b"four", 4)]).await.unwrap();
-        assert_eq!(os_b.recv(&mut buf).unwrap(), 4);
-    }
-
-    #[tokio::test]
-    async fn test_tun_write_failure() {
-        const TIMEOUT: Duration = Duration::from_secs(5);
-
-        let (a, os_a) = UnixDatagram::pair().unwrap();
-        let tun = Tun::new(a.into(), Arc::new(Stats::default())).unwrap();
-
-        drop(os_a);
-        tun.write(&[(b"x", 1)]).await.unwrap();
-        assert_eq!(tun.stats().get().rx_dropped_packets, 1);
-        tokio::time::timeout(TIMEOUT, tun.wait_failed())
-            .await
-            .unwrap();
-
-        let (b, os_b) = UnixDatagram::pair().unwrap();
-        tun.swap(b.into()).unwrap();
-        assert!(!tun.inner.set_failed(1));
-        tun.write(&[(b"y", 1)]).await.unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), tun.wait_failed())
-                .await
-                .is_err()
-        );
-
-        drop(os_b);
-    }
-
-    #[test]
-    fn test_is_closed_err() {
-        for (err, ret) in [
-            (libc::ENXIO, true),
-            (libc::EBADF, true),
-            (libc::EAGAIN, false),
-            (libc::ENOBUFS, false),
-            (libc::EMSGSIZE, false),
-            (libc::EINVAL, false),
-        ] {
-            assert_eq!(
-                is_closed_err(&io::Error::from_raw_os_error(err)),
-                ret,
-                "{err}"
-            );
-        }
-        assert!(!is_closed_err(&io::ErrorKind::TimedOut.into()));
-    }
-
-    #[tokio::test]
-    async fn test_tun_write_backpressure() {
-        let (a, os_a) = UnixDatagram::pair().unwrap();
-        let tun = Tun::new(a.into(), Arc::new(Stats::default())).unwrap();
-
-        let pkt = ([0u8; 1024], 1024);
-        while tun.stats().get().rx_dropped_packets == 0 {
-            tun.write(&[pkt]).await.unwrap();
-        }
-
-        let start = tokio::time::Instant::now();
-        tun.write(&[pkt; 100]).await.unwrap();
-        assert!(start.elapsed() < WRITE_TIMEOUT * 10);
-        assert_eq!(tun.stats().get().rx_dropped_packets, 101);
-
-        let rx_packets = tun.stats().get().rx_packets;
-        let mut buf = [0u8; 1024];
-        while tun.stats().get().rx_packets == rx_packets {
-            os_a.recv(&mut buf).unwrap();
-            tokio::time::sleep(Duration::from_millis(1)).await;
-            tun.write(&[pkt]).await.unwrap();
-        }
     }
 }

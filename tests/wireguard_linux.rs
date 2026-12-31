@@ -25,7 +25,6 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::net::UdpSocket;
 use std::process::{Command, Stdio};
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -110,7 +109,7 @@ fn test_wireguard_linux() {
 
     let host = TestHost::new();
     let tun = TunPair::new();
-    host.tun_fd.store(tun.fd(), Ordering::SeqCst);
+    host.set_tun(&tun);
     let guard = host.new_tunnel();
 
     let mut spec = get_config_spec(

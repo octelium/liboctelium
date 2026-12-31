@@ -15,7 +15,6 @@
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CString, c_char, c_void};
-use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle, ThreadId};
@@ -29,6 +28,7 @@ use crate::abi::*;
 use crate::config::NetworkConfig;
 use crate::errors::{Code, Error, Result};
 use crate::platform::NetworkInfo;
+use crate::tun::TunHandle;
 
 const LOG_QUEUE_SIZE: usize = 256;
 const STATE_QUEUE_SIZE: usize = 64;
@@ -93,7 +93,7 @@ impl Request {
 }
 
 pub enum Response {
-    ApplyNetworkConfig { tun_fd: Option<OwnedFd> },
+    ApplyNetworkConfig { tun: Option<TunHandle> },
     GetAccessToken { access_token: Zeroizing<String> },
 }
 
@@ -269,12 +269,12 @@ impl Host {
         self.queue.cond.notify_one();
     }
 
-    pub fn protect_socket(&self, fd: i32) -> Result<()> {
+    pub fn protect_socket(&self, sock: isize) -> Result<()> {
         let Some(protect_socket) = self.cb.protect_socket else {
             return Ok(());
         };
 
-        let ret = self.call(|ctx| unsafe { protect_socket(ctx, fd) })?;
+        let ret = self.call(|ctx| unsafe { protect_socket(ctx, sock) })?;
         if ret != 0 {
             return Err(Error::platform(format!(
                 "The host could not protect the socket: {ret}"
@@ -368,14 +368,14 @@ impl Host {
 
         let (ret, result) = match pending.typ {
             OCTELIUM_REQUEST_APPLY_NETWORK_CONFIG => {
-                let tun_fd = if self.has_flow() {
+                let tun = if self.has_flow() {
                     Ok(None)
                 } else {
-                    get_tun_fd(resp.tun_fd).map(Some)
+                    get_tun_handle(resp.tun_fd).map(Some)
                 };
 
-                match tun_fd {
-                    Ok(tun_fd) => (Ok(Response::ApplyNetworkConfig { tun_fd }), Ok(())),
+                match tun {
+                    Ok(tun) => (Ok(Response::ApplyNetworkConfig { tun }), Ok(())),
                     Err(err) => (Err(Error::platform(err.message())), Err(err)),
                 }
             }
@@ -573,7 +573,7 @@ fn run_dispatcher(queue: Arc<Queue>, host: std::sync::Weak<Host>) {
 }
 
 #[cfg(unix)]
-fn get_tun_fd(fd: i32) -> Result<OwnedFd> {
+fn get_tun_handle(fd: i32) -> Result<TunHandle> {
     use std::os::fd::BorrowedFd;
 
     if fd < 0 {
@@ -589,9 +589,9 @@ fn get_tun_fd(fd: i32) -> Result<OwnedFd> {
 }
 
 #[cfg(not(unix))]
-fn get_tun_fd(_fd: i32) -> Result<OwnedFd> {
+fn get_tun_handle(_fd: i32) -> Result<TunHandle> {
     Err(Error::unsupported(
-        "File descriptors are not supported on this platform",
+        "TUN file descriptors are not supported on this OS",
     ))
 }
 
@@ -711,7 +711,7 @@ pub mod tests {
     ) {
     }
 
-    unsafe extern "C" fn protect_socket(ctx: *mut c_void, _fd: i32) -> i32 {
+    unsafe extern "C" fn protect_socket(ctx: *mut c_void, _sock: isize) -> i32 {
         if let Some(calls) = unsafe { (ctx as *const AtomicU64).as_ref() } {
             std::thread::sleep(Duration::from_millis(100));
             calls.fetch_add(1, Ordering::SeqCst);

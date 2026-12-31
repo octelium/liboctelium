@@ -345,6 +345,9 @@ impl Controller {
                 }, if self.net_cfg.is_some() => {
                     warn!("The TUN device is no longer usable");
                     self.platform.reset();
+                    if let Some(tun) = &self.tun {
+                        tun.release();
+                    }
                     self.net_cfg = None;
                     self.set_err(Error::platform("The TUN device is no longer usable"));
                 }
@@ -458,15 +461,15 @@ impl Controller {
 
     async fn apply_network_config(&mut self, net_cfg: NetworkConfig) -> Result<()> {
         self.is_stale = true;
-        let fd = self.platform.apply(&net_cfg).await?;
+        let handle = self.platform.apply(&net_cfg).await?;
 
-        if let Some(fd) = fd {
+        if let Some(handle) = handle {
             let res = match &self.tun {
                 Some(tun) => {
                     debug!("Swapping the TUN device");
-                    tun.swap(fd)
+                    tun.swap(handle)
                 }
-                None => Tun::new(fd, self.stats.clone()).map(|tun| self.tun = Some(tun)),
+                None => Tun::new(handle, self.stats.clone()).map(|tun| self.tun = Some(tun)),
             };
 
             if let Err(err) = res {

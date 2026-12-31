@@ -1,6 +1,6 @@
 [package]
 name = "liboctelium"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.95"
 description = "The Octelium tunnel engine embedded by the Octelium client applications"
@@ -19,7 +19,6 @@ gotatun-crypto = { version = "0.1", default-features = false, features = ["ring"
 gotatun-noise = { version = "0.1", default-features = false, features = ["ring"] }
 gotatun-packet = "0.1"
 ipnetwork = "0.21"
-libc = "0.2"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 quinn-udp = { version = "0.5", default-features = false }
 ring = "0.17"
@@ -35,8 +34,25 @@ zeroize = "1"
 [target.'cfg(not(target_os = "android"))'.dependencies]
 rustls-platform-verifier = "0.7"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 system-configuration = "0.7"
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Media",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+] }
 
 [dev-dependencies]
 gotatun = { version = "0.11", default-features = false, features = ["device", "ring"] }

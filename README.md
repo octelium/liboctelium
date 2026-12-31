@@ -22,7 +22,8 @@ liboctelium                 liboctelium.so / liboctelium.a (Rust)
         │ OCTELIUM_REQUEST_APPLY_NETWORK_CONFIG  (HOST platform mode)
         ▼
 OS network interface        VpnService (Android), NEPacketTunnelProvider (iOS, macOS),
-                            or created by liboctelium itself (NATIVE mode, Linux, macOS)
+                            or created by liboctelium itself (NATIVE mode, Linux, macOS,
+                            Windows)
 ```
 
 The rule that the whole library follows is:
@@ -91,12 +92,23 @@ The rule that the whole library follows is:
 | iOS     | `NEPacketTunnelProvider` |                                                                |
 | macOS   | `NEPacketTunnelProvider` | utun, `ifconfig`, `route`, `SCDynamicStore`. It requires root  |
 | Linux   |                          | netlink, systemd-resolved. It requires `CAP_NET_ADMIN`         |
+| Windows |                          | Wintun, IP Helper, NRPT. It requires an administrator          |
 
 On macOS, the `HOST` mode is meant for the applications that embed a packet tunnel provider, which
 is the only way to be published on the App Store, and it requires the Network Extension entitlement.
 The `NATIVE` mode requires neither an entitlement nor a signature but the process must run as root.
 The DNS keys that it sets belong to the session of the process, so that macOS removes them even if
 the process crashes.
+
+On Windows, only Windows 10 and later are supported. The `NATIVE` mode loads `wintun.dll` from the
+directory of the liboctelium library or from that of the application. The adapter, its addresses and
+its routes are removed by Windows along with the process. The queries of the Cluster domains are
+sent to the Cluster DNS servers via a rule of the Name Resolution Policy Table (NRPT) while those of
+the other domains are not affected. Unlike the adapter, the rule outlives a process that crashes, but
+not a reboot, hence the host is supposed to call `octelium_cleanup` once it starts. If the rules are
+managed by the Group Policy of the machine, the Cluster DNS servers are set for the adapter itself and
+Windows can use them for all the domains. In the `HOST` mode, the packets can only be exchanged via
+`read_packets` and `write_packets`.
 
 ## Building
 
@@ -114,6 +126,10 @@ The build produces `liboctelium.so` or `liboctelium.dylib` (`cdylib`) and `liboc
   the `Security` and `CoreFoundation` frameworks.
 * macOS: build for `aarch64-apple-darwin` and `x86_64-apple-darwin` and merge the libraries via
   `lipo`. The install name of the shared library is `@rpath/liboctelium.dylib`.
+* Windows: build for `x86_64-pc-windows-msvc` or `aarch64-pc-windows-msvc`. The build produces
+  `octelium.dll`, which does not require the Visual C++ Redistributable, along with its import
+  library `octelium.dll.lib`. The host must ship the `wintun.dll` of the same architecture that is
+  published on [wintun.net](https://www.wintun.net).
 
 ## Testing
 
@@ -126,17 +142,24 @@ the constants, the functions and the layout of every C struct of `include/octeli
 Rust counterparts. The native
 platform tests create a real TUN device. On Linux, they run within a dedicated network namespace and
 they also check the interoperability with the WireGuard implementation of the kernel. On macOS, they
-run as root and they temporarily set the routes and the DNS of the machine:
+run as root and they temporarily set the routes and the DNS of the machine. On Windows, they do so
+too, they must be run by an administrator and `wintun.dll` must be in `target/debug/deps`:
 
 ```bash
 make test-native
 ```
 
+`make` is not needed on Windows:
+
+```powershell
+cargo test --test native_windows -- --ignored --test-threads=1
+```
+
 ## Releasing
 
 The tag must match the package version in `Cargo.toml` and `Cargo.lock`. For the first release,
-tag the reviewed commit `v0.4.0`. Pushing the tag runs the Linux and macOS checks and publishes a
-GitHub source release once they pass. The clients build the library from that source with the
+tag the reviewed commit `v0.5.0`. Pushing the tag runs the Linux, macOS and Windows checks and
+publishes a GitHub source release once they pass. The clients build the library from that source with the
 locked dependencies and the C header from the same revision.
 
 ## License

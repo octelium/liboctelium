@@ -15,8 +15,8 @@
 //! liboctelium is the Octelium tunnel engine embedded by the Octelium client
 //! applications. See `include/octelium.h` for its C ABI.
 
-#[cfg(not(unix))]
-compile_error!("liboctelium currently only supports Unix-like platforms");
+#[cfg(not(any(unix, windows)))]
+compile_error!("liboctelium currently only supports Unix-like platforms and Windows");
 
 pub mod abi;
 pub mod capi;
@@ -39,3 +39,5 @@ mod transport;
 mod tun;
 mod tunnel;
 mod wg;
+#[cfg(windows)]
+mod windows;

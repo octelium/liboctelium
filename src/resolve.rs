@@ -13,14 +13,13 @@
 // limitations under the License.
 
 use std::net::{IpAddr, SocketAddr};
-use std::os::fd::AsRawFd;
 use std::time::Duration;
 
 use tokio::time::Instant;
 use tracing::debug;
 
 use crate::host::Host;
-use crate::socket::{get_domain, new_udp_socket};
+use crate::socket::{get_domain, get_raw_socket, new_udp_socket};
 
 // The timeout of synthesizing the addresses of all the endpoints combined.
 const SYNTHESIS_TIMEOUT: Duration = Duration::from_secs(3);
@@ -104,7 +103,7 @@ impl<'a> Resolver<'a> {
             return false;
         };
 
-        if self.host.protect_socket(sock.as_raw_fd()).is_err() {
+        if self.host.protect_socket(get_raw_socket(&sock)).is_err() {
             return false;
         }
 

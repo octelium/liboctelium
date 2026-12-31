@@ -25,7 +25,7 @@ use crate::config::*;
 use crate::errors::{Error, Result};
 use crate::handles::Handles;
 use crate::host::{Callbacks, FlowCallbacks, LogLevel, RawResponse, to_cstring};
-use crate::platform::{DEFAULT_DEVICE_NAME, PlatformMode};
+use crate::platform::{DEFAULT_DEVICE_NAME, PlatformMode, cleanup};
 use crate::quicv0::{MAX_ACCESS_TOKEN_LEN, TLSOpts};
 use crate::tunnel::{Opts, Tunnel};
 
@@ -668,6 +668,11 @@ pub extern "C" fn octelium_tunnel_free(tunnel: u64) {
             TUNNELS.delete(tunnel);
         }
     });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn octelium_cleanup() -> i32 {
+    do_call(cleanup)
 }
 
 #[cfg(test)]

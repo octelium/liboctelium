@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::os::fd::OwnedFd;
-
 use ipnetwork::IpNetwork;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -23,8 +21,11 @@ use super::NetworkInfo;
 use super::linux::OSInterface;
 #[cfg(target_os = "macos")]
 use super::macos::OSInterface;
+#[cfg(windows)]
+use super::windows::OSInterface;
 use crate::config::{DNSConfig, NetworkConfig};
 use crate::errors::Result;
+use crate::tun::TunHandle;
 
 // Interface is a TUN interface of the OS. Deleting an address or a route that
 // no longer exists is not an error.
@@ -75,7 +76,7 @@ impl NativePlatform {
         })
     }
 
-    pub fn apply(&mut self, cfg: &NetworkConfig) -> Result<Option<OwnedFd>> {
+    pub fn apply(&mut self, cfg: &NetworkConfig) -> Result<Option<TunHandle>> {
         if let Some(dev) = &mut self.dev {
             dev.apply(cfg)?;
             return Ok(None);
@@ -83,8 +84,8 @@ impl NativePlatform {
 
         debug!("Creating TUN device: {} mtu: {}", self.device_name, cfg.mtu);
 
-        // The interface is removed along with its file descriptor on failure.
-        let (fd, iface) = OSInterface::create(&self.device_name, self.cancel.clone())?;
+        // The interface is removed along with its handle on failure.
+        let (tun, iface) = OSInterface::create(&self.device_name, self.cancel.clone())?;
         if iface.name() != self.device_name {
             debug!("Real TUN device name is now: {}", iface.name());
         }
@@ -94,7 +95,7 @@ impl NativePlatform {
 
         self.dev = Some(dev);
 
-        Ok(Some(fd))
+        Ok(Some(tun))
     }
 
     pub fn is_applied(&self, cfg: &NetworkConfig) -> bool {

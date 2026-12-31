@@ -17,7 +17,11 @@
 pub mod wg;
 
 use std::ffi::{CStr, CString, c_char, c_void};
+#[cfg(windows)]
+use std::net::UdpSocket;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::net::UnixDatagram;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -30,6 +34,11 @@ const TUN_BUF_SIZE: usize = 128 * 1024;
 
 const FLOW_READ_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_FLOW_PACKETS: usize = 8;
+
+#[cfg(unix)]
+pub type TunSocket = UnixDatagram;
+#[cfg(windows)]
+pub type TunSocket = UdpSocket;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Event {
@@ -73,16 +82,12 @@ pub struct TestHost {
     pub events: Mutex<Vec<Event>>,
     pub network_configs: Mutex<Vec<NetworkConfig>>,
     pub token_requests: AtomicU64,
-    pub protected: Mutex<Vec<i32>>,
+    pub protected: Mutex<Vec<isize>>,
     pub flow_calls: AtomicU64,
-    flow: Mutex<Option<TestFlow>>,
+    // The packet flow of the host is emulated over the socket of a TunPair.
+    flow_sock: Mutex<Option<TunSocket>>,
+    flow_read_tx: Mutex<Option<mpsc::Sender<()>>>,
     cond: Condvar,
-}
-
-// TestFlow emulates the packet flow of the host over the socket of a TunPair.
-struct TestFlow {
-    sock: UnixDatagram,
-    read_tx: mpsc::Sender<()>,
 }
 
 impl TestHost {
@@ -101,7 +106,8 @@ impl TestHost {
             token_requests: AtomicU64::new(0),
             protected: Mutex::new(Vec::new()),
             flow_calls: AtomicU64::new(0),
-            flow: Mutex::new(None),
+            flow_sock: Mutex::new(None),
+            flow_read_tx: Mutex::new(None),
             cond: Condvar::new(),
         })
     }
@@ -112,14 +118,38 @@ impl TestHost {
             on_event: Some(on_event),
             on_request: Some(on_request),
             protect_socket: Some(protect_socket),
-            read_packets: None,
-            write_packets: None,
+            read_packets: cfg!(windows).then_some(read_packets),
+            write_packets: cfg!(windows).then_some(write_packets),
             platform: OCTELIUM_PLATFORM_HOST,
             log_level: OCTELIUM_LOG_LEVEL_DEBUG,
             device_name: std::ptr::null(),
             root_certs: std::ptr::null(),
             insecure_tls: 0,
         }
+    }
+
+    pub fn get_native_opts(self: &Arc<Self>) -> octelium_tunnel_opts_t {
+        octelium_tunnel_opts_t {
+            platform: OCTELIUM_PLATFORM_NATIVE,
+            read_packets: None,
+            write_packets: None,
+            ..self.get_opts()
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn set_tun(&self, tun: &TunPair) {
+        self.tun_fd
+            .store(tun.tunnel_side.as_raw_fd(), Ordering::SeqCst);
+    }
+
+    #[cfg(windows)]
+    pub fn set_tun(&self, tun: &TunPair) {
+        self.set_flow(tun);
+    }
+
+    fn set_flow(&self, tun: &TunPair) {
+        *self.flow_sock.lock().unwrap() = Some(tun.tunnel_side.try_clone().unwrap());
     }
 
     pub fn new_tunnel(self: &Arc<Self>) -> TunnelGuard {
@@ -140,10 +170,38 @@ impl TestHost {
         let ret = unsafe { octelium_tunnel_new(OCTELIUM_ABI_VERSION, opts, &mut tunnel) };
         assert_eq!(ret, OCTELIUM_OK, "{}", get_last_error());
         self.tunnel.store(tunnel, Ordering::SeqCst);
+        if opts.read_packets.is_some() {
+            self.run_flow(tunnel);
+        }
         TunnelGuard {
             id: tunnel,
             _host: self.clone(),
         }
+    }
+
+    fn run_flow(self: &Arc<Self>, tunnel: u64) {
+        let (read_tx, read_rx) = mpsc::channel();
+        *self.flow_read_tx.lock().unwrap() = Some(read_tx);
+
+        let host = Arc::downgrade(self);
+        std::thread::spawn(move || {
+            for _ in read_rx {
+                let Some(host) = host.upgrade() else {
+                    return;
+                };
+                let sock = host
+                    .flow_sock
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|sock| sock.try_clone().unwrap());
+                drop(host);
+
+                if send_flow_packets(tunnel, sock.as_ref()) != OCTELIUM_OK {
+                    return;
+                }
+            }
+        });
     }
 
     // new_flow_tunnel exchanges the packets of the TunPair without passing its
@@ -153,29 +211,13 @@ impl TestHost {
         tun: &TunPair,
         opts: &octelium_tunnel_opts_t,
     ) -> TunnelGuard {
-        let (read_tx, read_rx) = mpsc::channel();
-        let sock = tun.tunnel_side.try_clone().unwrap();
-        *self.flow.lock().unwrap() = Some(TestFlow {
-            sock: sock.try_clone().unwrap(),
-            read_tx,
-        });
+        self.set_flow(tun);
 
-        let guard = self.new_tunnel_with_opts(&octelium_tunnel_opts_t {
+        self.new_tunnel_with_opts(&octelium_tunnel_opts_t {
             read_packets: Some(read_packets),
             write_packets: Some(write_packets),
             ..*opts
-        });
-
-        let tunnel = guard.id();
-        std::thread::spawn(move || {
-            for _ in read_rx {
-                if send_flow_packets(tunnel, &sock) != OCTELIUM_OK {
-                    return;
-                }
-            }
-        });
-
-        guard
+        })
     }
 
     pub fn get_states(&self) -> Vec<Event> {
@@ -407,9 +449,9 @@ unsafe extern "C" fn on_request(
     }
 }
 
-unsafe extern "C" fn protect_socket(ctx: *mut c_void, fd: i32) -> i32 {
+unsafe extern "C" fn protect_socket(ctx: *mut c_void, socket: isize) -> i32 {
     let host = unsafe { &*(ctx as *const TestHost) };
-    host.protected.lock().unwrap().push(fd);
+    host.protected.lock().unwrap().push(socket);
     host.protect_result.load(Ordering::SeqCst)
 }
 
@@ -417,8 +459,9 @@ unsafe extern "C" fn read_packets(ctx: *mut c_void) {
     let host = unsafe { &*(ctx as *const TestHost) };
     host.flow_calls.fetch_add(1, Ordering::SeqCst);
 
-    let flow = host.flow.lock().unwrap();
-    let _ = flow.as_ref().unwrap().read_tx.send(());
+    if let Some(read_tx) = host.flow_read_tx.lock().unwrap().as_ref() {
+        let _ = read_tx.send(());
+    }
 }
 
 unsafe extern "C" fn write_packets(
@@ -429,25 +472,30 @@ unsafe extern "C" fn write_packets(
     let host = unsafe { &*(ctx as *const TestHost) };
     host.flow_calls.fetch_add(1, Ordering::SeqCst);
 
-    let flow = host.flow.lock().unwrap();
+    let sock = host.flow_sock.lock().unwrap();
     for pkt in unsafe { std::slice::from_raw_parts(packets, packets_len) } {
         let pkt = unsafe { std::slice::from_raw_parts(pkt.data, pkt.len) };
-        flow.as_ref().unwrap().sock.send(pkt).unwrap();
+        sock.as_ref().unwrap().send(pkt).unwrap();
     }
 }
 
 // send_flow_packets sends an empty list if there is nothing to be read in time.
-fn send_flow_packets(tunnel: u64, sock: &UnixDatagram) -> i32 {
+fn send_flow_packets(tunnel: u64, sock: Option<&TunSocket>) -> i32 {
     let mut bufs: Vec<Vec<u8>> = Vec::new();
-    let mut buf = vec![0u8; 65536];
 
-    sock.set_read_timeout(Some(FLOW_READ_TIMEOUT)).unwrap();
-    while bufs.len() < MAX_FLOW_PACKETS
-        && let Ok(n) = sock.recv(&mut buf)
-    {
-        bufs.push(buf[..n].to_vec());
-        sock.set_read_timeout(Some(Duration::from_millis(1)))
-            .unwrap();
+    if let Some(sock) = sock {
+        let mut buf = vec![0u8; 65536];
+
+        sock.set_read_timeout(Some(FLOW_READ_TIMEOUT)).unwrap();
+        while bufs.len() < MAX_FLOW_PACKETS
+            && let Ok(n) = sock.recv(&mut buf)
+        {
+            bufs.push(buf[..n].to_vec());
+            sock.set_read_timeout(Some(Duration::from_millis(1)))
+                .unwrap();
+        }
+    } else {
+        std::thread::sleep(FLOW_READ_TIMEOUT);
     }
 
     let pkts: Vec<octelium_packet_t> = bufs
@@ -462,16 +510,31 @@ fn send_flow_packets(tunnel: u64, sock: &UnixDatagram) -> i32 {
 }
 
 // TunPair is a pair of connected datagram sockets that emulates a TUN
-// interface. The tunnel receives the fd of the first socket while the test
-// uses the second one as the OS side of the interface.
+// interface. The tunnel uses the first socket while the test uses the second
+// one as the OS side of the interface.
 pub struct TunPair {
-    pub tunnel_side: UnixDatagram,
-    pub os_side: UnixDatagram,
+    pub tunnel_side: TunSocket,
+    pub os_side: TunSocket,
+}
+
+#[cfg(unix)]
+fn new_socket_pair() -> (TunSocket, TunSocket) {
+    UnixDatagram::pair().unwrap()
+}
+
+#[cfg(windows)]
+fn new_socket_pair() -> (TunSocket, TunSocket) {
+    let a = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+    a.connect(b.local_addr().unwrap()).unwrap();
+    b.connect(a.local_addr().unwrap()).unwrap();
+
+    (a, b)
 }
 
 impl TunPair {
     pub fn new() -> TunPair {
-        let (tunnel_side, os_side) = UnixDatagram::pair().unwrap();
+        let (tunnel_side, os_side) = new_socket_pair();
         for sock in [&tunnel_side, &os_side] {
             let sock = socket2::SockRef::from(sock);
             sock.set_send_buffer_size(TUN_BUF_SIZE).unwrap();
@@ -484,10 +547,6 @@ impl TunPair {
             tunnel_side,
             os_side,
         }
-    }
-
-    pub fn fd(&self) -> i32 {
-        self.tunnel_side.as_raw_fd()
     }
 
     pub fn send(&self, pkt: &[u8]) {

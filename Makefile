@@ -6,7 +6,10 @@ build:
 test:
 	cargo test
 
-ifeq ($(shell uname -s),Darwin)
+ifeq ($(OS),Windows_NT)
+test-native:
+	cargo test --test native_windows -- --ignored --test-threads=1
+else ifeq ($(shell uname -s),Darwin)
 test-native:
 	cargo test --config 'target."cfg(target_os = \"macos\")".runner = "sudo"' --test native_macos -- --ignored
 else

@@ -14,10 +14,15 @@
 
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(windows)]
+use std::os::windows::io::AsRawSocket;
 
 use socket2::{Domain, Protocol, Socket, Type};
 use tracing::debug;
+#[cfg(windows)]
+use windows_sys::Win32::Networking::WinSock;
 
 use crate::errors::{Error, Result};
 use crate::host::Host;
@@ -39,7 +44,12 @@ pub fn bind_udp(host: &Host, profile: &Profile) -> Result<std::net::UdpSocket> {
         }
     };
 
-    host.protect_socket(sock.as_raw_fd())?;
+    host.protect_socket(get_raw_socket(&sock))?;
+
+    #[cfg(windows)]
+    if let Err(err) = ignore_icmp_errs(&sock) {
+        debug!("Could not ignore the ICMP errors of the UDP socket: {err}");
+    }
 
     if let Some(size) = profile.udp_buffer_size {
         if let Err(err) = sock.set_recv_buffer_size(size) {
@@ -72,9 +82,20 @@ fn do_bind_udp(domain: Domain) -> io::Result<Socket> {
 pub fn new_udp_socket(domain: Domain) -> io::Result<Socket> {
     let ret = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
     ret.set_nonblocking(true)?;
+    #[cfg(unix)]
     ret.set_cloexec(true)?;
 
     Ok(ret)
+}
+
+#[cfg(unix)]
+pub fn get_raw_socket(sock: &Socket) -> isize {
+    sock.as_raw_fd() as isize
+}
+
+#[cfg(windows)]
+pub fn get_raw_socket(sock: &Socket) -> isize {
+    sock.as_raw_socket() as isize
 }
 
 pub fn get_domain(addr: &SocketAddr) -> Domain {
@@ -87,10 +108,39 @@ pub fn get_domain(addr: &SocketAddr) -> Domain {
 // is_segmentation_err returns whether the coalesced datagrams have to be sent
 // separately. The ones that exceed the MTU of the network can only be fragmented
 // in this case.
+#[cfg(unix)]
 pub fn is_segmentation_err(err: &io::Error) -> bool {
     matches!(
         err.raw_os_error(),
         Some(libc::EIO | libc::EINVAL | libc::EMSGSIZE)
+    )
+}
+
+#[cfg(windows)]
+pub fn is_segmentation_err(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(WinSock::WSAEINVAL | WinSock::WSAEMSGSIZE | WinSock::WSAEOPNOTSUPP)
+    )
+}
+
+// is_dead_err returns whether the socket has been invalidated by the OS (e.g.
+// after the device has been suspended).
+#[cfg(unix)]
+pub fn is_dead_err(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EPIPE | libc::ENOTCONN | libc::EBADF | libc::ENOTSOCK)
+    )
+}
+
+#[cfg(windows)]
+pub fn is_dead_err(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(
+            WinSock::WSAESHUTDOWN | WinSock::WSAENOTCONN | WinSock::WSAEBADF | WinSock::WSAENOTSOCK
+        )
     )
 }
 
@@ -133,11 +183,25 @@ pub fn allow_fragmentation(sock: &std::net::UdpSocket) -> io::Result<()> {
     set_sockopt(fd, libc::IPPROTO_IP, libc::IP_DONTFRAG, 0)
 }
 
+#[cfg(windows)]
+pub fn allow_fragmentation(sock: &std::net::UdpSocket) -> io::Result<()> {
+    let is_ipv6 = sock.local_addr()?.is_ipv6();
+
+    set_sockopt(sock, WinSock::IPPROTO_IP, WinSock::IP_DONTFRAGMENT, 0)?;
+
+    if is_ipv6 {
+        set_sockopt(sock, WinSock::IPPROTO_IPV6, WinSock::IPV6_DONTFRAG, 0)?;
+    }
+
+    Ok(())
+}
+
 #[cfg(not(any(
     target_os = "linux",
     target_os = "android",
     target_os = "ios",
-    target_os = "macos"
+    target_os = "macos",
+    windows
 )))]
 pub fn allow_fragmentation(_sock: &std::net::UdpSocket) -> io::Result<()> {
     Ok(())
@@ -164,4 +228,101 @@ fn set_sockopt(fd: i32, level: i32, name: i32, val: i32) -> io::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(windows)]
+fn set_sockopt(sock: &impl AsRawSocket, level: i32, name: i32, val: i32) -> io::Result<()> {
+    let ret = unsafe {
+        WinSock::setsockopt(
+            sock.as_raw_socket() as WinSock::SOCKET,
+            level,
+            name,
+            &val as *const i32 as *const u8,
+            std::mem::size_of::<i32>() as i32,
+        )
+    };
+    if ret != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(())
+}
+
+#[cfg(windows)]
+fn ignore_icmp_errs(sock: &impl AsRawSocket) -> io::Result<()> {
+    for code in [WinSock::SIO_UDP_CONNRESET, WinSock::SIO_UDP_NETRESET] {
+        let val = 0u32;
+        let mut n = 0u32;
+
+        let ret = unsafe {
+            WinSock::WSAIoctl(
+                sock.as_raw_socket() as WinSock::SOCKET,
+                code,
+                &val as *const u32 as *const std::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut n,
+                std::ptr::null_mut(),
+                None,
+            )
+        };
+        if ret != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::time::Duration;
+
+    use crate::host::tests::new_host;
+
+    #[tokio::test]
+    async fn test_bind_udp() {
+        const TIMEOUT: Duration = Duration::from_secs(5);
+
+        let sock = bind_udp(&new_host(), &Profile::get()).unwrap();
+        allow_fragmentation(&sock).unwrap();
+        let port = sock.local_addr().unwrap().port();
+        let is_ipv6 = sock.local_addr().unwrap().is_ipv6();
+        let sock = tokio::net::UdpSocket::from_std(sock).unwrap();
+
+        let get_addr = |port: u16| {
+            let ip = Ipv4Addr::LOCALHOST;
+            if is_ipv6 {
+                SocketAddr::from((ip.to_ipv6_mapped(), port))
+            } else {
+                SocketAddr::from((ip, port))
+            }
+        };
+
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let closed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+
+        sock.send_to(b"x", get_addr(closed_port)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        peer.send_to(b"hello", ("127.0.0.1", port)).await.unwrap();
+        let mut buf = [0u8; 16];
+        let (n, src) = tokio::time::timeout(TIMEOUT, sock.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"hello");
+
+        sock.send_to(b"world", src).await.unwrap();
+        let n = tokio::time::timeout(TIMEOUT, peer.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"world");
+    }
 }

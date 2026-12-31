@@ -32,6 +32,8 @@ use tracing::{debug, warn};
 use zeroize::Zeroizing;
 
 use crate::clock::SuspendDetector;
+#[cfg(windows)]
+use crate::clock::TimerResolution;
 use crate::config::{Config, Gateway};
 use crate::errors::{Code, Error, Result};
 use crate::host::{Request, Response, lock};
@@ -195,6 +197,8 @@ pub struct QuicEngine {
     reader: JoinHandle<()>,
     watcher: JoinHandle<()>,
     cancel: CancellationToken,
+    #[cfg(windows)]
+    _timer_resolution: TimerResolution,
 }
 
 impl QuicEngine {
@@ -234,6 +238,8 @@ impl QuicEngine {
             reader,
             watcher,
             cancel,
+            #[cfg(windows)]
+            _timer_resolution: TimerResolution::new(),
         };
 
         ret.update(cfg);

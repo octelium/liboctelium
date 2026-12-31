@@ -73,7 +73,7 @@ fn test_wireguard() {
 
     let host = TestHost::new();
     let tun = TunPair::new();
-    host.tun_fd.store(tun.fd(), Ordering::SeqCst);
+    host.set_tun(&tun);
 
     let guard = host.new_tunnel();
     let tunnel = guard.id();
@@ -143,7 +143,7 @@ fn test_wireguard() {
 
     // Updating the DNS reconfigures the network interface with a new TUN fd.
     let tun2 = TunPair::new();
-    host.tun_fd.store(tun2.fd(), Ordering::SeqCst);
+    host.set_tun(&tun2);
 
     spec.dns_mode = OCTELIUM_DNS_MODE_FULL;
     spec.gateways.remove(1);
@@ -189,7 +189,7 @@ struct TestTunnel {
 fn new_test_tunnel() -> TestTunnel {
     let host = TestHost::new();
     let tun = TunPair::new();
-    host.tun_fd.store(tun.fd(), Ordering::SeqCst);
+    host.set_tun(&tun);
     let guard = host.new_tunnel();
 
     TestTunnel { host, tun, guard }
@@ -339,6 +339,7 @@ fn test_wireguard_source() {
 
 // test_wireguard_tun_failure checks that the network interface is applied
 // again once it is closed by the OS.
+#[cfg(unix)]
 #[test]
 fn test_wireguard_tun_failure() {
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -355,7 +356,7 @@ fn test_wireguard_tun_failure() {
     check_exchange(&rt, &t.tun, &mut gw, [10, 100, 1, 1], b"hello");
 
     let tun2 = TunPair::new();
-    t.host.tun_fd.store(tun2.fd(), Ordering::SeqCst);
+    t.host.set_tun(&tun2);
     t.tun.send(b"");
 
     let cfgs = t.host.wait_network_configs(2, TIMEOUT);
@@ -422,7 +423,7 @@ fn test_wireguard_apply_failure() {
     assert_eq!(get_stats(t.guard.id()).connected_gateways, 0);
 
     let tun2 = TunPair::new();
-    t.host.tun_fd.store(tun2.fd(), Ordering::SeqCst);
+    t.host.set_tun(&tun2);
     t.host.network_result.store(OCTELIUM_OK, Ordering::SeqCst);
     assert_eq!(spec.apply(t.guard.id()), OCTELIUM_OK);
     t.host.wait_state(OCTELIUM_STATE_CONNECTED, TIMEOUT);

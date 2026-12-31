@@ -42,6 +42,7 @@ use crate::network::{NetworkState, get_reconnect_backoff};
 use crate::profile::Profile;
 use crate::resolve::{Endpoints, Resolver};
 use crate::routes::RouteTable;
+use crate::socket::is_dead_err;
 use crate::transport::{TransportCtx, TransportStatus, get_no_gateway_err};
 use crate::tun::{IpPacket, MAX_WRITE_PACKETS, PACKET_BUF_SIZE, Tun};
 
@@ -882,7 +883,7 @@ impl Runner {
             }
         }
 
-        if is_socket_dead(&err) && self.bind_at.is_none() {
+        if is_dead_err(&err) && self.bind_at.is_none() {
             self.on_socket_dead(err);
         }
     }
@@ -913,15 +914,6 @@ impl Drop for Runner {
     fn drop(&mut self) {
         self.abort_resolver();
     }
-}
-
-// is_socket_dead returns whether the socket has been invalidated by the OS
-// (e.g. after the device has been suspended).
-fn is_socket_dead(err: &io::Error) -> bool {
-    matches!(
-        err.raw_os_error(),
-        Some(libc::EPIPE | libc::ENOTCONN | libc::EBADF | libc::ENOTSOCK)
-    )
 }
 
 // pad pads a packet to a multiple of 16 bytes without exceeding the MTU.

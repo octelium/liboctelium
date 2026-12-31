@@ -55,9 +55,8 @@ fn test_native_linux() {
 
     let device_name = std::ffi::CString::new(DEVICE_NAME).unwrap();
     let opts = octelium_tunnel_opts_t {
-        platform: OCTELIUM_PLATFORM_NATIVE,
         device_name: device_name.as_ptr(),
-        ..host.get_opts()
+        ..host.get_native_opts()
     };
 
     let guard = host.new_tunnel_with_opts(&opts);
