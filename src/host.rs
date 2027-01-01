@@ -483,6 +483,7 @@ impl Host {
                 let info = info.as_ref().zip(device_name.as_ref()).map(|(info, name)| {
                     octelium_network_info_t {
                         device_name: name.as_ptr(),
+                        implementation_mode: info.implementation_mode as u32,
                         mtu: info.mtu,
                         is_dns_configured: info.is_dns_configured as u8,
                     }
@@ -892,6 +893,7 @@ pub mod tests {
             q.push(Message::Network {
                 info: Some(NetworkInfo {
                     device_name: "octelium".to_string(),
+                    implementation_mode: crate::config::ImplementationMode::Tun,
                     mtu,
                     is_dns_configured: false,
                 }),

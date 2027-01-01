@@ -30,15 +30,15 @@ use zeroize::Zeroizing;
 use crate::network::get_backoff;
 use crate::resolve::Endpoints;
 
-const REKEY_AFTER_TIME: Duration = Duration::from_secs(120);
+pub const REKEY_AFTER_TIME: Duration = Duration::from_secs(120);
 const REKEY_AFTER_TIME_RECV: Duration = Duration::from_secs(165);
 pub const REJECT_AFTER_TIME: Duration = Duration::from_secs(180);
 const ZEROIZE_AFTER_TIME: Duration = Duration::from_secs(540);
 
 // The following timeouts are slightly longer than those of the WireGuard
 // state machine so that its timers are always due once they elapse.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(5400);
-const NEW_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(15400);
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(5400);
+pub const NEW_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(15400);
 const PASSIVE_KEEPALIVE_TIMEOUT: Duration = Duration::from_millis(10050);
 const SESSION_TIMEOUT_MARGIN: Duration = Duration::from_millis(100);
 
@@ -50,13 +50,13 @@ const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(120);
 
 // The number of the handshake initiations that are sent to an endpoint until
 // the next one is tried.
-const HANDSHAKES_PER_ENDPOINT: u32 = 2;
+pub const HANDSHAKES_PER_ENDPOINT: u32 = 2;
 
 // The number of the handshake initiations of every retry once a peer is known
 // to be unreachable.
 const HANDSHAKES_PER_RETRY: u32 = 3;
 
-const FAILING_TIMEOUT: Duration = Duration::from_secs(15);
+pub const FAILING_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct PeerConfig {

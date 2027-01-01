@@ -109,8 +109,16 @@ jobs:
           curl --fail --show-error --location --retry 3 --output wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
           echo "$WINTUN_SHA256  wintun.zip" | sha256sum --check --strict
           "$SYSTEMROOT/System32/tar.exe" -xf wintun.zip
-          cp "wintun/bin/${{ matrix.arch }}/wintun.dll" target/debug/deps/
-      - run: cargo test --locked --test native_windows -- --ignored --test-threads=1
+      - name: Test the native platform
+        shell: pwsh
+        run: |
+          $executable = cargo test --locked --test native_windows --no-run --message-format=json |
+            ForEach-Object { ($_ | ConvertFrom-Json).executable } |
+            Where-Object { $_ }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item "wintun/bin/${{ matrix.arch }}/wintun.dll" (Split-Path $executable)
+          cargo test --locked --test native_windows -- --ignored --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build the shared library
         shell: bash
         run: |

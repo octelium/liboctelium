@@ -53,6 +53,7 @@ pub struct Event {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetworkInfo {
     pub device_name: String,
+    pub implementation_mode: u32,
     pub mtu: u32,
     pub is_dns_configured: bool,
 }
@@ -369,6 +370,7 @@ unsafe extern "C" fn on_event(ctx: *mut c_void, event: *const octelium_event_t) 
         message: unsafe { get_string(event.message) },
         network_info: unsafe { event.network_info.as_ref() }.map(|info| NetworkInfo {
             device_name: unsafe { get_string(info.device_name) },
+            implementation_mode: info.implementation_mode,
             mtu: info.mtu,
             is_dns_configured: info.is_dns_configured != 0,
         }),
@@ -646,6 +648,7 @@ pub struct GatewaySpec {
 pub struct ConfigSpec {
     pub domain: String,
     pub tunnel_mode: u32,
+    pub implementation_mode: u32,
     pub dns_mode: u32,
     pub l3_mode: u32,
     pub mtu: i32,
@@ -774,6 +777,7 @@ impl ConfigSpec {
 
         let prefs = octelium_preferences_t {
             tunnel_mode: self.tunnel_mode,
+            implementation_mode: self.implementation_mode,
             dns_mode: self.dns_mode,
             mtu: self.pref_mtu,
             keepalive_seconds: self.keepalive_seconds,
@@ -805,6 +809,7 @@ pub fn get_config_spec(tunnel_mode: u32, gateways: Vec<GatewaySpec>) -> ConfigSp
     ConfigSpec {
         domain: "example.com".to_string(),
         tunnel_mode,
+        implementation_mode: OCTELIUM_IMPLEMENTATION_MODE_DEFAULT,
         dns_mode: OCTELIUM_DNS_MODE_DEFAULT,
         l3_mode: OCTELIUM_L3_MODE_BOTH,
         mtu: 1280,

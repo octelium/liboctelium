@@ -16,23 +16,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::runtime::{Handle, Runtime};
+use tokio::runtime::Runtime;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use crate::config::{Config, NetworkConfig};
+use crate::config::{Config, ImplementationMode, NetworkConfig};
 use crate::errors::{Error, Result};
 use crate::host::{Callbacks, Host, LogLevel, State, lock};
 use crate::log::Logger;
 use crate::network::{NetworkState, get_backoff};
-use crate::platform::{NetworkInfo, Platform, PlatformMode};
+use crate::platform::{Handle, NetworkInfo, Platform, PlatformMode};
 use crate::profile::Profile;
 use crate::quicv0::{self, TLSOpts};
 use crate::stats::{Snapshot, Stats};
-use crate::transport::{Transport, TransportCtx, TransportStatus};
+use crate::transport::{Device, Transport, TransportCtx, TransportStatus};
 use crate::tun::{Flow, Tun};
 
 // CLOSE_TIMEOUT is enough for the transport and the interface to be cleaned up.
@@ -57,6 +57,7 @@ pub struct Opts {
 
 pub struct Tunnel {
     host: Arc<Host>,
+    is_kernel_supported: bool,
     logger: Logger,
     runtime: Mutex<Option<Runtime>>,
     config_tx: watch::Sender<Option<Arc<Config>>>,
@@ -123,7 +124,8 @@ impl Tunnel {
                 status_tx,
             },
             cfg: None,
-            tun: None,
+            dev: None,
+            is_established: false,
             transport: None,
             domain: String::new(),
             net_cfg: None,
@@ -143,6 +145,7 @@ impl Tunnel {
 
         Ok(Arc::new(Tunnel {
             host,
+            is_kernel_supported: cfg!(target_os = "linux") && opts.platform == PlatformMode::Native,
             logger,
             runtime: Mutex::new(Some(runtime)),
             config_tx,
@@ -172,6 +175,13 @@ impl Tunnel {
     pub fn set_config(&self, mut cfg: Config) -> Result<u64> {
         self.check_closed()?;
         cfg.get_network_config()?;
+
+        if cfg.get_implementation_mode() == ImplementationMode::Kernel && !self.is_kernel_supported
+        {
+            return Err(Error::unsupported(
+                "The kernel implementation mode is not supported",
+            ));
+        }
 
         let mut ret = 0;
         self.config_tx.send_modify(|cur| {
@@ -258,7 +268,7 @@ impl Tunnel {
             };
 
             // A runtime cannot be shut down from within another one.
-            if Handle::try_current().is_ok() {
+            if tokio::runtime::Handle::try_current().is_ok() {
                 let _ = std::thread::spawn(shutdown).join();
             } else {
                 shutdown();
@@ -287,7 +297,8 @@ struct Controller {
     status_rx: watch::Receiver<TransportStatus>,
     ctx: TransportCtx,
     cfg: Option<Arc<Config>>,
-    tun: Option<Tun>,
+    dev: Option<Device>,
+    is_established: bool,
     transport: Option<Transport>,
     // The domain of the current transport.
     domain: String,
@@ -353,17 +364,18 @@ impl Controller {
                     self.update_state();
                 }
                 _ = async {
-                    match &self.tun {
-                        Some(tun) => tun.wait_failed().await,
+                    match &self.dev {
+                        Some(dev) => dev.wait_failed().await,
                         None => std::future::pending().await,
                     }
                 }, if self.net_cfg.is_some() => {
-                    warn!("The TUN device is no longer usable");
+                    warn!("The tunnel interface is no longer usable");
                     self.reset_platform();
-                    if let Some(tun) = &self.tun {
-                        tun.release();
+                    match &self.dev {
+                        Some(Device::Tun(tun)) => tun.release(),
+                        _ => self.stop_device().await,
                     }
-                    self.set_err(Error::platform("The TUN device is no longer usable"));
+                    self.set_err(Error::platform("The tunnel interface is no longer usable"));
                 }
                 _ = async {
                     match &mut self.transport {
@@ -400,7 +412,7 @@ impl Controller {
                 } => {
                     self.sync_at = None;
                     if self.net_cfg.is_some() && self.platform.sync() {
-                        warn!("The TUN device has been modified. Applying the tunnel config again");
+                        warn!("The tunnel interface has been modified. Applying the tunnel config again");
                         self.is_stale = true;
                         self.reconcile().await;
                     }
@@ -441,7 +453,7 @@ impl Controller {
     // set_err schedules a retry unless the tunnel has never been established
     // in which case it is up to the host to retry.
     fn set_err(&mut self, err: Error) {
-        if self.tun.is_none() {
+        if !self.is_established {
             self.state = State::Failed;
         } else {
             self.schedule_retry();
@@ -457,7 +469,16 @@ impl Controller {
             Some(Instant::now() + get_backoff(self.retries, RETRY_BACKOFF_MIN, RETRY_BACKOFF_MAX));
     }
 
+    async fn stop_device(&mut self) {
+        self.stop_transport().await;
+        if let Some(dev) = self.dev.take() {
+            dev.close();
+        }
+    }
+
     fn reset_platform(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.stats.set_source(None);
         self.platform.reset();
         self.net_cfg = None;
         self.update_network_info();
@@ -486,15 +507,25 @@ impl Controller {
             self.update_state();
         }
 
+        let mode = cfg.get_implementation_mode();
+        if !self.platform.is_compatible(mode) {
+            debug!("The implementation mode has changed. Replacing the interface");
+            self.stop_device().await;
+            self.reset_platform();
+            self.update_state();
+        }
+
         // The Gateways are updated even if the current interface could not be
         // reconfigured unless they belong to another Cluster.
         let ret = match &self.net_cfg {
             Some(cur) if cur.is_equivalent(&net_cfg) && !self.is_stale => Ok(()),
-            _ => self.apply_network_config(net_cfg).await,
+            _ => self.apply_network_config(net_cfg, mode).await,
         };
 
-        let Some(tun) = self.tun.clone() else {
-            return ret.and(Err(Error::platform("The TUN device is not available")));
+        let Some(dev) = self.dev.clone() else {
+            return ret.and(Err(Error::platform(
+                "The tunnel interface is not available",
+            )));
         };
 
         if ret.is_err() && self.domain != cfg.domain {
@@ -511,7 +542,7 @@ impl Controller {
         match &mut self.transport {
             Some(transport) => transport.update(cfg)?,
             None => {
-                self.transport = Some(Transport::new(self.ctx.clone(), tun, cfg)?);
+                self.transport = Some(Transport::new(self.ctx.clone(), dev, cfg)?);
                 self.domain = cfg.domain.clone();
             }
         }
@@ -519,36 +550,61 @@ impl Controller {
         ret
     }
 
-    async fn apply_network_config(&mut self, net_cfg: NetworkConfig) -> Result<()> {
+    async fn apply_network_config(
+        &mut self,
+        net_cfg: NetworkConfig,
+        mode: ImplementationMode,
+    ) -> Result<()> {
         self.is_stale = true;
-        let ret = self.platform.apply(&net_cfg).await;
+        let ret = self.platform.apply(&net_cfg, mode).await;
         if ret.is_err() {
             self.update_network_info();
         }
         let handle = ret?;
 
         if let Some(handle) = handle {
-            let res = match &self.tun {
-                Some(tun) => {
-                    debug!("Swapping the TUN device");
-                    tun.swap(handle)
-                }
-                None => Tun::new(handle, self.stats.clone()).map(|tun| self.tun = Some(tun)),
-            };
-
-            if let Err(err) = res {
+            if let Err(err) = self.set_handle(handle).await {
                 self.reset_platform();
                 return Err(err);
             }
-        } else if self.tun.is_none()
+        } else if self.dev.is_none()
             && let Some(flow) = &self.flow
         {
-            self.tun = Some(Tun::from_flow(flow.clone(), self.stats.clone()));
+            self.dev = Some(Device::Tun(Tun::from_flow(
+                flow.clone(),
+                self.stats.clone(),
+            )));
         }
+        self.is_established |= self.dev.is_some();
 
         self.is_stale = !self.platform.is_applied(&net_cfg);
         self.net_cfg = Some(net_cfg);
         self.update_network_info();
+
+        Ok(())
+    }
+
+    async fn set_handle(&mut self, handle: Handle) -> Result<()> {
+        match (handle, &self.dev) {
+            (Handle::Tun(handle), Some(Device::Tun(tun))) => {
+                debug!("Swapping the TUN device");
+                tun.swap(handle)?;
+            }
+            (Handle::Tun(handle), _) => {
+                let tun = Tun::new(handle, self.stats.clone())?;
+                self.stop_device().await;
+                self.dev = Some(Device::Tun(tun));
+            }
+            #[cfg(target_os = "linux")]
+            (Handle::Kernel(handle), _) => {
+                self.stop_device().await;
+                self.stats.set_source(Some(Box::new({
+                    let handle = handle.clone();
+                    move || Some(handle.get_stats().ok()?.into())
+                })));
+                self.dev = Some(Device::Kernel(handle));
+            }
+        }
 
         Ok(())
     }
@@ -622,8 +678,8 @@ impl Controller {
             warn!("Timed out closing the transport");
         }
 
-        if let Some(tun) = self.tun.take() {
-            tun.close();
+        if let Some(dev) = self.dev.take() {
+            dev.close();
         }
 
         debug!("Closed dev controller");

@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::os::fd::OwnedFd;
 use std::process::Command;
 use std::time::Duration;
 
@@ -25,9 +24,10 @@ use system_configuration::dynamic_store::{SCDynamicStore, SCDynamicStoreBuilder}
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
+use super::Handle;
 use super::command::{Output, run_command};
 use super::native::Interface;
-use crate::config::{DNSConfig, NetworkConfig};
+use crate::config::{DNSConfig, ImplementationMode, NetworkConfig};
 use crate::errors::{Error, Result};
 use crate::tun::create_utun;
 
@@ -62,11 +62,15 @@ impl OSInterface {
         get_unit(name).map(|_| ())
     }
 
-    pub fn create(name: &str, cancel: CancellationToken) -> Result<(OwnedFd, OSInterface)> {
+    pub fn create(
+        name: &str,
+        _mode: ImplementationMode,
+        cancel: CancellationToken,
+    ) -> Result<(Handle, OSInterface)> {
         let (fd, name) = create_utun(get_unit(name)?)?;
 
         Ok((
-            fd,
+            Handle::Tun(fd),
             OSInterface {
                 name,
                 cancel,

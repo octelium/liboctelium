@@ -21,6 +21,8 @@ use crate::config::{Config, TunnelMode};
 use crate::errors::{Error, Result};
 use crate::host::Host;
 use crate::network::NetworkState;
+#[cfg(target_os = "linux")]
+use crate::platform::KernelHandle;
 use crate::profile::Profile;
 use crate::quicv0::QuicEngine;
 use crate::tun::Tun;
@@ -49,16 +51,53 @@ pub struct TransportCtx {
     pub status_tx: watch::Sender<TransportStatus>,
 }
 
+#[derive(Clone)]
+pub enum Device {
+    Tun(Tun),
+    #[cfg(target_os = "linux")]
+    Kernel(KernelHandle),
+}
+
+impl Device {
+    pub async fn wait_failed(&self) {
+        match self {
+            Device::Tun(tun) => tun.wait_failed().await,
+            #[cfg(target_os = "linux")]
+            Device::Kernel(handle) => handle.wait_removed().await,
+        }
+    }
+
+    pub fn close(&self) {
+        match self {
+            Device::Tun(tun) => tun.close(),
+            #[cfg(target_os = "linux")]
+            Device::Kernel(_) => {}
+        }
+    }
+}
+
 pub enum Transport {
     WireGuard(WgEngine),
     QUICV0(QuicEngine),
 }
 
 impl Transport {
-    pub fn new(ctx: TransportCtx, tun: Tun, cfg: &Config) -> Result<Transport> {
-        match cfg.tunnel_mode {
-            TunnelMode::WireGuard => Ok(Transport::WireGuard(WgEngine::new(ctx, tun, cfg)?)),
-            TunnelMode::QUICV0 => Ok(Transport::QUICV0(QuicEngine::new(ctx, tun, cfg)?)),
+    pub fn new(ctx: TransportCtx, dev: Device, cfg: &Config) -> Result<Transport> {
+        match (cfg.tunnel_mode, dev) {
+            (TunnelMode::WireGuard, Device::Tun(tun)) => {
+                Ok(Transport::WireGuard(WgEngine::new(ctx, tun, cfg)?))
+            }
+            (TunnelMode::QUICV0, Device::Tun(tun)) => {
+                Ok(Transport::QUICV0(QuicEngine::new(ctx, tun, cfg)?))
+            }
+            #[cfg(target_os = "linux")]
+            (TunnelMode::WireGuard, Device::Kernel(handle)) => Ok(Transport::WireGuard(
+                WgEngine::new_kernel(ctx, handle, cfg)?,
+            )),
+            #[cfg(target_os = "linux")]
+            (TunnelMode::QUICV0, Device::Kernel(_)) => {
+                Err(Error::internal("QUICv0 requires a TUN device"))
+            }
         }
     }
 

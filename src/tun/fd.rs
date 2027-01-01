@@ -31,6 +31,11 @@ const PI_LEN: usize = 4;
 // A packet is dropped if the TUN interface does not accept it in time.
 const WRITE_TIMEOUT: Duration = Duration::from_millis(50);
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const READ_INTEREST: Interest = Interest::READABLE.add(Interest::ERROR);
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const READ_INTEREST: Interest = Interest::READABLE;
+
 pub type TunHandle = OwnedFd;
 
 pub struct OSTun {
@@ -65,7 +70,7 @@ impl OSTun {
 
     pub async fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
-            let mut guard = self.fd.readable().await?;
+            let mut guard = self.fd.ready(READ_INTEREST).await?;
             match guard.try_io(|fd| read_packet(fd.get_ref().as_raw_fd(), buf, self.has_pi)) {
                 Ok(ret) => return ret,
                 Err(_would_block) => continue,

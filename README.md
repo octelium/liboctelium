@@ -46,8 +46,9 @@ The rule that the whole library follows is:
   mode, liboctelium asks the host to apply it via an asynchronous request that returns the TUN
   file descriptor. On iOS and macOS, there is no such descriptor and the host exchanges the packets
   of its `NEPacketTunnelFlow` in batches via `read_packets`, `octelium_tunnel_send_packets` and
-  `write_packets` instead. In the `NATIVE` platform mode, liboctelium creates and configures the TUN
-  device by itself and it reports its actual name, MTU and DNS state via `OCTELIUM_EVENT_NETWORK`.
+  `write_packets` instead. In the `NATIVE` platform mode, liboctelium creates and configures the
+  tunnel interface by itself and it reports its actual name, implementation, MTU and DNS state via
+  `OCTELIUM_EVENT_NETWORK`.
 * Every config has a revision that is returned by `octelium_tunnel_set_config`. The state events
   report the revision of the last applied config, so that the host knows when a change is in use.
   The tunnel is only connected once at least one of its Gateways has been reached.
@@ -55,7 +56,9 @@ The rule that the whole library follows is:
   of every Gateway. It is built on top of the sans-IO WireGuard state machine of GotaTun. It has
   no periodic timers: it only wakes up for a packet or for the earliest deadline of a Gateway and
   the persistent keepalives of all the Gateways are sent together. The preshared keys are derived
-  from `wireguard_preshared_key_root` for the Gateways that use them.
+  from `wireguard_preshared_key_root` for the Gateways that use them. On Linux, the `NATIVE` mode
+  uses the WireGuard implementation of the kernel instead whenever it is available, in which case
+  liboctelium only configures the Gateways via netlink and observes their handshakes and counters.
 * The QUICv0 transport asks the host for the current short-lived access token whenever it
   (re)connects to a Gateway. The Gateways that connect at the same time share the same token. A
   host that has to authenticate again completes the request with
@@ -71,7 +74,7 @@ The rule that the whole library follows is:
 * Every address of a Gateway is used. The addresses that have a route are tried first, the IPv4
   addresses are synthesized for NAT64 networks on iOS and the next address is tried whenever the
   current one does not respond.
-* Once the TUN device has been established, a failure to apply the network configuration or to use
+* Once the tunnel interface has been established, a failure to apply the network configuration or to use
   the device is retried by liboctelium itself. A failure to establish it for the first time is
   reported as `OCTELIUM_STATE_FAILED` and it is up to the host to retry.
 * The transport sockets can be excluded from the tunnel via the optional `protect_socket`
@@ -91,7 +94,7 @@ The rule that the whole library follows is:
 | Android | `VpnService`             |                                                                |
 | iOS     | `NEPacketTunnelProvider` |                                                                |
 | macOS   | `NEPacketTunnelProvider` | utun, `ifconfig`, `route`, `SCDynamicStore`. It requires root  |
-| Linux   |                          | netlink, systemd-resolved. It requires `CAP_NET_ADMIN`         |
+| Linux   |                          | WireGuard or TUN, netlink, systemd-resolved. It requires root  |
 | Windows |                          | Wintun, IP Helper, NRPT. It requires an administrator          |
 
 On macOS, the `HOST` mode is meant for the applications that embed a packet tunnel provider, which
@@ -99,6 +102,20 @@ is the only way to be published on the App Store, and it requires the Network Ex
 The `NATIVE` mode requires neither an entitlement nor a signature but the process must run as root.
 The DNS keys that it sets belong to the session of the process, so that macOS removes them even if
 the process crashes.
+
+On Linux, WireGuard is implemented by the kernel by default. liboctelium falls back to a TUN device if
+the kernel does not support it (e.g. the `wireguard` module is not available) while QUICv0 always uses
+a TUN device. The host can enforce either of them via `implementation_mode`, which can be changed at
+any time. The DNS is set via systemd-resolved, in which case only the queries of the Cluster domains
+are sent to the Cluster DNS servers. Otherwise, `/etc/resolv.conf` is replaced until the tunnel is
+closed and the Cluster DNS servers are used for all the domains. Only one tunnel can use
+`/etc/resolv.conf` at a time, including those of the Octelium CLI. A WireGuard interface of the kernel
+and `/etc/resolv.conf` outlive a process that crashes, hence the host is supposed to call
+`octelium_cleanup` once it starts. It only removes the interfaces that were created by a liboctelium
+process that no longer runs. The interface is configured again if its addresses, its routes, its
+Gateways or its DNS are modified by another process and it is created again if it is removed. A route
+that already belongs to another interface is rejected. If IPv6 is disabled, only the IPv4 addresses are
+used.
 
 On Windows, only Windows 10 version 2004 (build 19041) and later are supported. The `NATIVE` mode loads `wintun.dll` from the
 directory of the liboctelium library or from that of the application. The adapter, its addresses and
@@ -147,10 +164,12 @@ cargo test
 The tests include end-to-end WireGuard and QUICv0 tunnels against local Gateways and a check of
 the constants, the functions and the layout of every C struct of `include/octelium.h` against their
 Rust counterparts. The native
-platform tests create a real TUN device. On Linux, they run within a dedicated network namespace and
-they also check the interoperability with the WireGuard implementation of the kernel. On macOS, they
-run as root and they temporarily set the routes and the DNS of the machine. On Windows, they do so
-too, they must be run by an administrator and `wintun.dll` must be in `target/debug/deps`:
+platform tests create real tunnel interfaces. On Linux, they run within dedicated network and mount
+namespaces, so that they do not affect the machine, and they require the `wireguard` kernel module,
+`ip` and `wg`. On macOS, they run as root and they temporarily set the routes and the DNS of the
+machine. On Windows, they do so too, they must be run by an administrator and `wintun.dll` must be in
+the directory of the test executable, which is printed by
+`cargo test --test native_windows --no-run`:
 
 ```bash
 make test-native
@@ -165,7 +184,7 @@ cargo test --test native_windows -- --ignored --test-threads=1
 ## Releasing
 
 The tag must match the package version in `Cargo.toml` and `Cargo.lock`. For the first release,
-tag the reviewed commit `v0.5.0`. Pushing the tag runs the Linux, macOS and Windows checks and
+tag the reviewed commit `v0.6.0`. Pushing the tag runs the Linux, macOS and Windows checks and
 publishes a GitHub source release once they pass. The clients build the library from that source with the
 locked dependencies and the C header from the same revision.
 

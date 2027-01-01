@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(target_os = "linux")]
+mod device;
+#[cfg(target_os = "linux")]
+mod kernel;
 mod peer;
 mod psk;
 mod socket;
@@ -39,6 +43,8 @@ use crate::config::Config;
 use crate::errors::{Error, Result};
 use crate::host::Host;
 use crate::network::{NetworkState, get_reconnect_backoff};
+#[cfg(target_os = "linux")]
+use crate::platform::KernelHandle;
 use crate::profile::Profile;
 use crate::resolve::{Endpoints, Resolver};
 use crate::routes::RouteTable;
@@ -87,6 +93,22 @@ impl WgEngine {
         let cancel = CancellationToken::new();
 
         let task = tokio::spawn(Runner::new(ctx, tun, cfg_rx).run(cancel.clone()));
+
+        Ok(WgEngine {
+            cfg_tx,
+            cancel,
+            task,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn new_kernel(ctx: TransportCtx, handle: KernelHandle, cfg: &Config) -> Result<WgEngine> {
+        debug!("Creating a new WireGuard kernel engine");
+
+        let (cfg_tx, cfg_rx) = watch::channel(Arc::new(get_wg_config(cfg)?));
+        let cancel = CancellationToken::new();
+
+        let task = tokio::spawn(kernel::Runner::new(ctx, handle, cfg_rx).run(cancel.clone()));
 
         Ok(WgEngine {
             cfg_tx,
@@ -926,6 +948,11 @@ fn get_keys(private_key: &[u8; 32]) -> Keys {
         private_key,
         public_key,
     }
+}
+
+#[cfg(target_os = "linux")]
+fn get_public_key(private_key: &[u8; 32]) -> [u8; 32] {
+    PublicKey::from(&StaticSecret::from(*private_key)).to_bytes()
 }
 
 fn get_wg_config(cfg: &Config) -> Result<WgConfig> {

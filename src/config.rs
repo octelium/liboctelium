@@ -48,6 +48,14 @@ pub enum TunnelMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ImplementationMode {
+    Default = 0,
+    Kernel = 1,
+    Tun = 2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum L3Mode {
     Both,
     V4,
@@ -96,6 +104,7 @@ pub struct Config {
     pub revision: u64,
     pub domain: String,
     pub tunnel_mode: TunnelMode,
+    pub implementation_mode: ImplementationMode,
     pub dns_mode: DNSMode,
     pub l3_mode: L3Mode,
     pub mtu: u32,
@@ -153,6 +162,13 @@ impl Config {
         match ip {
             IpAddr::V4(_) => self.ipv4_supported(),
             IpAddr::V6(_) => self.ipv6_supported(),
+        }
+    }
+
+    pub fn get_implementation_mode(&self) -> ImplementationMode {
+        match self.tunnel_mode {
+            TunnelMode::WireGuard => self.implementation_mode,
+            TunnelMode::QUICV0 => ImplementationMode::Tun,
         }
     }
 
@@ -458,6 +474,7 @@ pub mod tests {
             revision: 0,
             domain: "example.com".to_string(),
             tunnel_mode: TunnelMode::WireGuard,
+            implementation_mode: ImplementationMode::Default,
             dns_mode: DNSMode::Default,
             l3_mode: L3Mode::Both,
             mtu: 0,

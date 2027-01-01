@@ -65,7 +65,7 @@ extern "C" {
 // value is added. The host passes the version it is built against to
 // octelium_tunnel_new which rejects a different major version and a newer minor
 // version.
-#define OCTELIUM_ABI_VERSION_MAJOR 5
+#define OCTELIUM_ABI_VERSION_MAJOR 6
 #define OCTELIUM_ABI_VERSION_MINOR 0
 #define OCTELIUM_ABI_VERSION ((OCTELIUM_ABI_VERSION_MAJOR << 16) | OCTELIUM_ABI_VERSION_MINOR)
 
@@ -90,11 +90,11 @@ enum {
 	OCTELIUM_PLATFORM_HOST = 0,
 	// NATIVE means that liboctelium creates and configures the OS network
 	// interface by itself including its addresses, routes and DNS. The process
-	// must be privileged (i.e. CAP_NET_ADMIN on Linux, root on macOS and an
-	// administrator or LocalSystem on Windows). On Windows, wintun.dll must be in
-	// the directory of the liboctelium library or in that of the application. It
-	// is currently only supported on Linux, macOS and Windows 10 version 2004 and
-	// later.
+	// must be privileged (i.e. CAP_NET_ADMIN along with the permission to set the
+	// DNS on Linux, root on macOS and an administrator or LocalSystem on Windows).
+	// On Windows, wintun.dll must be in the directory of the liboctelium library or
+	// in that of the application. It is currently only supported on Linux, macOS
+	// and Windows 10 version 2004 and later.
 	OCTELIUM_PLATFORM_NATIVE = 1,
 };
 
@@ -109,6 +109,20 @@ enum {
 enum {
 	OCTELIUM_TUNNEL_MODE_WIREGUARD = 0,
 	OCTELIUM_TUNNEL_MODE_QUICV0 = 1,
+};
+
+// The implementation of the tunnel interface in the NATIVE platform mode. The
+// values are identical to those of daemonv1.ConnectionOptions.ImplementationMode.
+enum {
+	// DEFAULT uses the WireGuard implementation of the kernel on Linux. It falls
+	// back to TUN if the kernel does not support it.
+	OCTELIUM_IMPLEMENTATION_MODE_DEFAULT = 0,
+	// KERNEL never falls back to TUN. It is only supported for WireGuard on Linux
+	// in the NATIVE platform mode.
+	OCTELIUM_IMPLEMENTATION_MODE_KERNEL = 1,
+	// TUN means that liboctelium itself implements the tunnel on top of a TUN
+	// device.
+	OCTELIUM_IMPLEMENTATION_MODE_TUN = 2,
 };
 
 // The values are identical to those of userv1.ConnectionState.L3Mode.
@@ -237,6 +251,9 @@ typedef struct {
 // Connection.
 typedef struct {
 	uint32_t tunnel_mode;
+	// ImplementationMode is ignored for QUICv0 which always uses TUN. Changing it
+	// replaces the tunnel interface.
+	uint32_t implementation_mode;
 	uint32_t dns_mode;
 	// MTU overrides the MTU of the Connection state. Zero means unset.
 	int32_t mtu;
@@ -359,6 +376,8 @@ typedef struct {
 typedef struct {
 	// DeviceName is the actual name of the interface (e.g. utun4 on macOS).
 	const char *device_name;
+	// ImplementationMode is either KERNEL or TUN.
+	uint32_t implementation_mode;
 	uint32_t mtu;
 	// IsDNSConfigured is unset if the DNS is disabled or if it could not be
 	// configured.
@@ -399,7 +418,9 @@ typedef struct {
 	// Revision is identical to that of the last OCTELIUM_EVENT_STATE.
 	uint64_t revision;
 	// TX is all the traffic read from the tunnel interface including the packets
-	// that are dropped afterwards.
+	// that are dropped afterwards. The counters are those of the interface itself
+	// if it is implemented by the kernel, hence they also include the overhead of
+	// WireGuard while they do not include the dropped packets.
 	uint64_t tx_packets;
 	uint64_t tx_bytes;
 	// RX is the traffic of the Gateways that is written to the tunnel interface.
@@ -451,7 +472,7 @@ typedef struct {
 	octelium_event_fn on_event;
 	// OnRequest is required.
 	octelium_request_fn on_request;
-	// ProtectSocket is optional.
+	// ProtectSocket is optional. It is not invoked for the sockets of the kernel.
 	octelium_protect_socket_fn protect_socket;
 	// ReadPackets and WritePackets are set by the hosts whose tunnel interface
 	// has no file descriptor (i.e. iOS, macOS and Windows). They are only
@@ -522,7 +543,9 @@ int32_t octelium_tunnel_get_stats(uint64_t tunnel, octelium_stats_t *stats);
 // abandons all the pending requests. In the NATIVE platform mode, it also
 // removes the tunnel interface and reverts the DNS configuration. Whatever could
 // not be reverted, including what belongs to the previous processes, can be
-// removed afterwards via octelium_cleanup, which reports whether it succeeds.
+// removed afterwards via octelium_cleanup, which reports whether it succeeds. On
+// Linux, that includes the WireGuard interfaces of the kernel, which outlive a
+// process that crashes. Whatever belongs to a running process is never removed.
 void octelium_tunnel_free(uint64_t tunnel);
 
 int32_t octelium_cleanup(void);

@@ -21,9 +21,13 @@ mod macos;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod native;
 #[cfg(target_os = "linux")]
-mod netlink;
+pub mod netlink;
 #[cfg(windows)]
 mod nrpt;
+#[cfg(target_os = "linux")]
+mod owner;
+#[cfg(target_os = "linux")]
+mod resolvconf;
 #[cfg(windows)]
 mod windows;
 
@@ -34,10 +38,13 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
-use crate::config::NetworkConfig;
+use crate::config::{ImplementationMode, NetworkConfig};
 use crate::errors::{Error, Result};
 use crate::host::{Host, Request, Response};
 use crate::tun::TunHandle;
+
+#[cfg(target_os = "linux")]
+pub use linux::KernelHandle;
 
 const PLATFORM_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -57,12 +64,19 @@ pub enum PlatformMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetworkInfo {
     pub device_name: String,
+    pub implementation_mode: ImplementationMode,
     pub mtu: u32,
     pub is_dns_configured: bool,
 }
 
+pub enum Handle {
+    Tun(TunHandle),
+    #[cfg(target_os = "linux")]
+    Kernel(KernelHandle),
+}
+
 // Platform configures the OS network interface of the tunnel. apply returns
-// a new TUN handle whenever the interface has been (re)created.
+// a new handle whenever the interface has been (re)created.
 pub enum Platform {
     Host(HostPlatform),
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -105,11 +119,29 @@ impl Platform {
         }
     }
 
-    pub async fn apply(&mut self, cfg: &NetworkConfig) -> Result<Option<TunHandle>> {
+    pub async fn apply(
+        &mut self,
+        cfg: &NetworkConfig,
+        mode: ImplementationMode,
+    ) -> Result<Option<Handle>> {
         match self {
-            Platform::Host(p) => p.apply(cfg).await,
+            Platform::Host(p) => {
+                let _ = mode;
+                Ok(p.apply(cfg).await?.map(Handle::Tun))
+            }
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            Platform::Native(p) => tokio::task::block_in_place(|| p.apply(cfg)),
+            Platform::Native(p) => tokio::task::block_in_place(|| p.apply(cfg, mode)),
+        }
+    }
+
+    pub fn is_compatible(&self, mode: ImplementationMode) -> bool {
+        match self {
+            Platform::Host(_) => {
+                let _ = mode;
+                true
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            Platform::Native(p) => p.is_compatible(mode),
         }
     }
 
@@ -172,7 +204,12 @@ pub fn cleanup() -> Result<()> {
     windows::cleanup()
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn cleanup() -> Result<()> {
+    linux::cleanup()
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn cleanup() -> Result<()> {
     Ok(())
 }

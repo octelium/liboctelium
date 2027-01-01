@@ -372,6 +372,7 @@ unsafe fn get_config(cfg: *const octelium_config_t) -> Result<Config> {
         .copied()
         .unwrap_or(octelium_preferences_t {
             tunnel_mode: OCTELIUM_TUNNEL_MODE_WIREGUARD,
+            implementation_mode: OCTELIUM_IMPLEMENTATION_MODE_DEFAULT,
             dns_mode: OCTELIUM_DNS_MODE_DEFAULT,
             mtu: 0,
             keepalive_seconds: 0,
@@ -384,6 +385,18 @@ unsafe fn get_config(cfg: *const octelium_config_t) -> Result<Config> {
             return Err(Error::invalid_argument(format!(
                 "Unsupported tunnelMode: {}",
                 prefs.tunnel_mode
+            )));
+        }
+    };
+
+    let implementation_mode = match prefs.implementation_mode {
+        OCTELIUM_IMPLEMENTATION_MODE_DEFAULT => ImplementationMode::Default,
+        OCTELIUM_IMPLEMENTATION_MODE_KERNEL => ImplementationMode::Kernel,
+        OCTELIUM_IMPLEMENTATION_MODE_TUN => ImplementationMode::Tun,
+        _ => {
+            return Err(Error::invalid_argument(format!(
+                "Unsupported implementationMode: {}",
+                prefs.implementation_mode
             )));
         }
     };
@@ -470,6 +483,7 @@ unsafe fn get_config(cfg: *const octelium_config_t) -> Result<Config> {
         revision: 0,
         domain,
         tunnel_mode,
+        implementation_mode,
         dns_mode,
         l3_mode,
         mtu: parse_mtu(state.mtu, MAX_CONNECTION_MTU)?,

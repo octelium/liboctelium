@@ -19,18 +19,17 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use super::NetworkInfo;
 #[cfg(target_os = "linux")]
 use super::linux::OSInterface;
 #[cfg(target_os = "macos")]
 use super::macos::OSInterface;
 #[cfg(windows)]
 use super::windows::OSInterface;
-use crate::config::{DNSConfig, NetworkConfig};
+use super::{Handle, NetworkInfo};
+use crate::config::{DNSConfig, ImplementationMode, NetworkConfig};
 use crate::errors::{Error, Result};
-use crate::tun::TunHandle;
 
-// Interface is a TUN interface of the OS. Deleting an address or a route that
+// Interface is a tunnel interface of the OS. Deleting an address or a route that
 // no longer exists is not an error.
 pub trait Interface {
     fn name(&self) -> &str;
@@ -48,6 +47,10 @@ pub trait Interface {
     fn set_dns(&mut self, dns: &DNSConfig) -> Result<Option<Error>>;
 
     fn unset_dns(&mut self) -> Result<()>;
+
+    fn is_kernel(&self) -> bool {
+        false
+    }
 
     fn is_up(&self) -> bool {
         true
@@ -73,6 +76,7 @@ pub trait Interface {
 pub struct NativePlatform {
     device_name: String,
     cancel: CancellationToken,
+    mode: ImplementationMode,
     dev: Option<Device<OSInterface>>,
 }
 
@@ -97,30 +101,45 @@ impl NativePlatform {
         Ok(NativePlatform {
             device_name: device_name.to_string(),
             cancel,
+            mode: ImplementationMode::Default,
             dev: None,
         })
     }
 
-    pub fn apply(&mut self, cfg: &NetworkConfig) -> Result<Option<TunHandle>> {
+    pub fn apply(
+        &mut self,
+        cfg: &NetworkConfig,
+        mode: ImplementationMode,
+    ) -> Result<Option<Handle>> {
         if let Some(dev) = &mut self.dev {
             dev.apply(cfg)?;
             return Ok(None);
         }
 
-        debug!("Creating TUN device: {} mtu: {}", self.device_name, cfg.mtu);
+        debug!(
+            "Creating the interface: {} mtu: {} mode: {mode:?}",
+            self.device_name, cfg.mtu
+        );
 
         // The interface is removed along with its handle on failure.
-        let (tun, iface) = OSInterface::create(&self.device_name, self.cancel.clone())?;
+        let (handle, iface) = OSInterface::create(&self.device_name, mode, self.cancel.clone())?;
         if iface.name() != self.device_name {
-            debug!("Real TUN device name is now: {}", iface.name());
+            debug!("The real name of the interface is now: {}", iface.name());
         }
 
         let mut dev = Device::new(iface);
         dev.apply(cfg)?;
 
+        self.mode = mode;
         self.dev = Some(dev);
 
-        Ok(Some(tun))
+        Ok(Some(handle))
+    }
+
+    pub fn is_compatible(&self, mode: ImplementationMode) -> bool {
+        self.dev
+            .as_ref()
+            .is_none_or(|dev| is_compatible(dev.iface.is_kernel(), self.mode, mode))
     }
 
     pub fn is_applied(&self, cfg: &NetworkConfig) -> bool {
@@ -170,6 +189,11 @@ impl<T: Interface> Device<T> {
     fn get_network_info(&self) -> NetworkInfo {
         NetworkInfo {
             device_name: self.iface.name().to_string(),
+            implementation_mode: if self.iface.is_kernel() {
+                ImplementationMode::Kernel
+            } else {
+                ImplementationMode::Tun
+            },
             mtu: self.mtu,
             is_dns_configured: self.dns.is_some(),
         }
@@ -310,6 +334,14 @@ impl<T: Interface> Device<T> {
     }
 }
 
+fn is_compatible(is_kernel: bool, created: ImplementationMode, mode: ImplementationMode) -> bool {
+    match mode {
+        ImplementationMode::Default => is_kernel || created == ImplementationMode::Default,
+        ImplementationMode::Kernel => is_kernel,
+        ImplementationMode::Tun => !is_kernel,
+    }
+}
+
 fn get_diff(a: &[IpNetwork], b: &[IpNetwork]) -> Vec<IpNetwork> {
     a.iter().filter(|itm| !b.contains(itm)).copied().collect()
 }
@@ -424,6 +456,7 @@ mod tests {
             dev.get_network_info(),
             NetworkInfo {
                 device_name: "fake0".to_string(),
+                implementation_mode: ImplementationMode::Tun,
                 mtu: 1280,
                 is_dns_configured: true,
             }
@@ -445,6 +478,30 @@ mod tests {
             ]
         );
         assert!(!dev.get_network_info().is_dns_configured);
+    }
+
+    #[test]
+    fn test_is_compatible() {
+        use ImplementationMode::*;
+
+        for (is_kernel, created, mode, ret) in [
+            (true, Default, Default, true),
+            (true, Default, Kernel, true),
+            (true, Kernel, Default, true),
+            (true, Default, Tun, false),
+            (false, Default, Default, true),
+            (false, Default, Tun, true),
+            (false, Default, Kernel, false),
+            (false, Tun, Tun, true),
+            (false, Tun, Default, false),
+            (false, Tun, Kernel, false),
+        ] {
+            assert_eq!(
+                is_compatible(is_kernel, created, mode),
+                ret,
+                "{is_kernel} {created:?} {mode:?}"
+            );
+        }
     }
 
     // test_device_failure checks that only whatever has failed is applied

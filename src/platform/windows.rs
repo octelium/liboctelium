@@ -45,9 +45,10 @@ use windows_sys::Win32::Networking::WinSock::{
 };
 use windows_sys::core::GUID;
 
+use super::Handle;
 use super::native::Interface;
 use super::nrpt::{Rule, RuleStore, flush_cache, has_policy_rules};
-use crate::config::{DNSConfig, NetworkConfig};
+use crate::config::{DNSConfig, ImplementationMode, NetworkConfig};
 use crate::errors::{Error, Result};
 use crate::tun::TunHandle;
 use crate::windows::{Library, check_err, has_err_code, to_wide};
@@ -87,7 +88,11 @@ impl OSInterface {
         Ok(())
     }
 
-    pub fn create(name: &str, cancel: CancellationToken) -> Result<(TunHandle, OSInterface)> {
+    pub fn create(
+        name: &str,
+        _mode: ImplementationMode,
+        cancel: CancellationToken,
+    ) -> Result<(Handle, OSInterface)> {
         OSInterface::validate_name(name)?;
 
         if let Err(err) = cleanup() {
@@ -114,7 +119,7 @@ impl OSInterface {
             cancel,
         };
 
-        Ok((tun, ret))
+        Ok((Handle::Tun(tun), ret))
     }
 
     fn wait_families(&mut self, cfg: &NetworkConfig) -> Result<()> {
