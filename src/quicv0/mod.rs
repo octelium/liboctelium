@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use ipnetwork::IpNetwork;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -189,6 +189,7 @@ struct EngineCtx {
     access_token_generation: AtomicU64,
     epoch_tx: watch::Sender<Epoch>,
     suspend: Mutex<SuspendDetector>,
+    dead: Arc<Notify>,
 }
 
 pub struct QuicEngine {
@@ -205,10 +206,11 @@ impl QuicEngine {
     pub fn new(ctx: TransportCtx, tun: Tun, cfg: &Config) -> Result<QuicEngine> {
         debug!("Creating a new QUIC engine");
 
+        let dead = Arc::new(Notify::new());
         let endpoint = quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
             None,
-            QuicSocket::bind(&ctx.host, &ctx.profile)?,
+            QuicSocket::bind(&ctx.host, &ctx.profile, dead.clone())?,
             Arc::new(quinn::TokioRuntime),
         )
         .map_err(|e| Error::transport(format!("Could not create the QUIC endpoint: {e}")))?;
@@ -225,6 +227,7 @@ impl QuicEngine {
             access_token_generation: AtomicU64::new(0),
             epoch_tx: watch::Sender::new(Epoch::default()),
             suspend: Mutex::new(SuspendDetector::new()),
+            dead,
         });
 
         let cancel = CancellationToken::new();
@@ -462,7 +465,7 @@ impl EngineCtx {
     }
 
     fn rebind(&self) -> Result<()> {
-        let sock = QuicSocket::bind(&self.ctx.host, &self.ctx.profile)?;
+        let sock = QuicSocket::bind(&self.ctx.host, &self.ctx.profile, self.dead.clone())?;
         self.endpoint
             .rebind_abstract(sock)
             .map_err(|e| Error::platform(format!("Could not rebind the QUIC endpoint: {e}")))
@@ -926,7 +929,8 @@ fn get_gateway_config(cfg: &Config, gw: &Gateway) -> Option<GatewayConfig> {
 }
 
 // run_network_loop rebinds the endpoint whenever the underlying network
-// changes or whenever the host asks for the connections to be verified.
+// changes, whenever the host asks for the connections to be verified or whenever
+// the current socket is no longer usable.
 async fn run_network_loop(ctx: Arc<EngineCtx>, cancel: CancellationToken) {
     let mut network_rx = ctx.ctx.network_rx.clone();
     network_rx.mark_unchanged();
@@ -939,6 +943,10 @@ async fn run_network_loop(ctx: Arc<EngineCtx>, cancel: CancellationToken) {
                 res = network_rx.changed() => if res.is_err() {
                     return;
                 },
+                _ = ctx.dead.notified() => {
+                    attempt = 1;
+                    continue;
+                }
             }
         } else {
             tokio::select! {

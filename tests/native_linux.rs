@@ -65,13 +65,19 @@ fn test_native_linux() {
     let mut spec = get_native_config_spec(&gw, client_secret);
 
     assert_eq!(spec.apply(tunnel), OCTELIUM_OK, "{}", get_last_error());
-    host.wait_state(OCTELIUM_STATE_CONNECTED, TIMEOUT);
+    let ev = host.wait_state(OCTELIUM_STATE_CONNECTED, TIMEOUT);
 
     assert!(host.network_configs.lock().unwrap().is_empty());
 
     let info = host.get_network_info().unwrap();
     assert_eq!(info.device_name, DEVICE_NAME);
     assert_eq!(info.mtu, 1300);
+    if info.is_dns_configured {
+        assert_eq!(ev.error, OCTELIUM_OK, "{ev:?}");
+    } else {
+        assert_eq!(ev.error, OCTELIUM_ERR_PLATFORM, "{ev:?}");
+        assert!(ev.message.contains("Could not set the DNS"), "{ev:?}");
+    }
 
     let link = run(&["ip", "-o", "link", "show", "dev", DEVICE_NAME]);
     assert!(link.contains("mtu 1300"), "{link}");
@@ -91,6 +97,7 @@ fn test_native_linux() {
 
     // Updating the routes replaces the stale ones.
     spec.cidr = ("10.101.0.0/16".to_string(), String::new());
+    spec.dns_mode = OCTELIUM_DNS_MODE_DISABLED;
     assert_eq!(spec.apply(tunnel), OCTELIUM_OK, "{}", get_last_error());
 
     let deadline = std::time::Instant::now() + TIMEOUT;

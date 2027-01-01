@@ -17,7 +17,7 @@ use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -37,6 +37,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::core::GUID;
 
 use crate::errors::{Error, Result};
+use crate::host::lock;
 use crate::windows::{Library, get_module_dir, has_err_code, to_wide};
 
 const DLL_NAME: &str = "wintun.dll";
@@ -45,6 +46,7 @@ const TUNNEL_TYPE: &str = "Octelium";
 const RING_CAPACITY: u32 = 8 * 1024 * 1024;
 
 const WAIT_FAILURE_DELAY: Duration = Duration::from_millis(100);
+const MAX_WAIT_FAILURES: u32 = 10;
 
 const LOG_LEVEL_INFO: i32 = 0;
 const LOG_LEVEL_WARN: i32 = 1;
@@ -54,6 +56,7 @@ type SessionHandle = *mut c_void;
 type LoggerFn = unsafe extern "system" fn(level: i32, timestamp: u64, message: *const u16);
 
 static WINTUN: OnceLock<Wintun> = OnceLock::new();
+static WINTUN_LOADING: Mutex<()> = Mutex::new(());
 
 struct Wintun {
     create_adapter: unsafe extern "system" fn(*const u16, *const u16, *const GUID) -> AdapterHandle,
@@ -70,6 +73,11 @@ struct Wintun {
 
 impl Wintun {
     fn get() -> Result<&'static Wintun> {
+        if let Some(ret) = WINTUN.get() {
+            return Ok(ret);
+        }
+
+        let _guard = lock(&WINTUN_LOADING);
         if let Some(ret) = WINTUN.get() {
             return Ok(ret);
         }
@@ -220,23 +228,32 @@ impl OSTun {
     pub fn try_read(&self, buf: &mut [u8]) -> io::Result<usize> {
         let wintun = self.handle.adapter.wintun;
 
-        let mut len = 0u32;
-        let pkt = unsafe { (wintun.receive_packet)(self.handle.session, &mut len) };
-        if pkt.is_null() {
-            let err = io::Error::last_os_error();
-            if has_err_code(&err, &[ERROR_NO_MORE_ITEMS]) {
-                return Err(io::ErrorKind::WouldBlock.into());
+        loop {
+            let mut len = 0u32;
+            let pkt = unsafe { (wintun.receive_packet)(self.handle.session, &mut len) };
+            if pkt.is_null() {
+                let err = io::Error::last_os_error();
+                if has_err_code(&err, &[ERROR_NO_MORE_ITEMS]) {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                return Err(err);
             }
-            return Err(err);
-        }
 
-        let len = (len as usize).min(buf.len());
-        unsafe {
-            std::ptr::copy_nonoverlapping(pkt, buf.as_mut_ptr(), len);
-            (wintun.release_receive_packet)(self.handle.session, pkt);
-        }
+            let len = len as usize;
+            let is_valid = len > 0 && len <= buf.len();
+            unsafe {
+                if is_valid {
+                    std::ptr::copy_nonoverlapping(pkt, buf.as_mut_ptr(), len);
+                }
+                (wintun.release_receive_packet)(self.handle.session, pkt);
+            }
 
-        Ok(len)
+            if is_valid {
+                return Ok(len);
+            }
+
+            debug!("Dropping a packet of an invalid size: {len}");
+        }
     }
 
     pub async fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
@@ -246,7 +263,7 @@ impl OSTun {
                 ret => return ret,
             }
 
-            self.waiter.wait().await;
+            self.waiter.wait().await?;
         }
     }
 
@@ -289,6 +306,7 @@ struct WaiterState {
     close_event: OwnedHandle,
     is_armed: AtomicBool,
     is_closed: AtomicBool,
+    is_failed: AtomicBool,
     notify: Notify,
 }
 
@@ -298,6 +316,7 @@ unsafe impl Sync for WaiterState {}
 impl WaiterState {
     fn run(&self) {
         let events = [self.close_event.as_raw_handle(), self.event];
+        let mut failures = 0;
 
         loop {
             while !self.is_armed.swap(false, Ordering::AcqRel) {
@@ -312,12 +331,19 @@ impl WaiterState {
             };
             match ret.wrapping_sub(WAIT_OBJECT_0) {
                 0 => return,
-                1 => {}
+                1 => failures = 0,
                 _ => {
                     debug!(
                         "Could not wait for the TUN device: {}",
                         io::Error::last_os_error()
                     );
+
+                    failures += 1;
+                    if failures >= MAX_WAIT_FAILURES {
+                        self.is_failed.store(true, Ordering::Release);
+                        self.notify.notify_one();
+                        return;
+                    }
                     thread::sleep(WAIT_FAILURE_DELAY);
                 }
             }
@@ -334,6 +360,7 @@ impl Waiter {
             close_event: new_event()?,
             is_armed: AtomicBool::new(false),
             is_closed: AtomicBool::new(false),
+            is_failed: AtomicBool::new(false),
             notify: Notify::new(),
         });
 
@@ -350,10 +377,18 @@ impl Waiter {
         })
     }
 
-    async fn wait(&self) {
-        self.state.is_armed.store(true, Ordering::Release);
-        self.unpark();
-        self.state.notify.notified().await;
+    async fn wait(&self) -> io::Result<()> {
+        if !self.state.is_failed.load(Ordering::Acquire) {
+            self.state.is_armed.store(true, Ordering::Release);
+            self.unpark();
+            self.state.notify.notified().await;
+        }
+
+        if self.state.is_failed.load(Ordering::Acquire) {
+            return Err(io::Error::other("Could not wait for the TUN device"));
+        }
+
+        Ok(())
     }
 
     fn unpark(&self) {
@@ -397,7 +432,10 @@ mod tests {
 
         for _ in 0..100 {
             unsafe { SetEvent(event.as_raw_handle()) };
-            tokio::time::timeout(TIMEOUT, waiter.wait()).await.unwrap();
+            tokio::time::timeout(TIMEOUT, waiter.wait())
+                .await
+                .unwrap()
+                .unwrap();
         }
 
         while tokio::time::timeout(Duration::from_millis(50), waiter.wait())
@@ -406,10 +444,27 @@ mod tests {
         {}
 
         unsafe { SetEvent(event.as_raw_handle()) };
-        tokio::time::timeout(TIMEOUT, waiter.wait()).await.unwrap();
+        tokio::time::timeout(TIMEOUT, waiter.wait())
+            .await
+            .unwrap()
+            .unwrap();
 
         drop(waiter);
         drop(Waiter::new(event.as_raw_handle()).unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_waiter_failure() {
+        const TIMEOUT: Duration = Duration::from_secs(10);
+
+        let waiter = Waiter::new(std::ptr::null_mut()).unwrap();
+
+        let is_failed =
+            tokio::time::timeout(TIMEOUT, async { while waiter.wait().await.is_ok() {} })
+                .await
+                .is_ok();
+        assert!(is_failed);
+        assert!(waiter.wait().await.is_err());
     }
 
     #[test]

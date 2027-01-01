@@ -124,6 +124,38 @@ pub fn is_segmentation_err(err: &io::Error) -> bool {
     )
 }
 
+#[cfg(windows)]
+pub fn is_gso_err(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(WinSock::WSAEINVAL | WinSock::WSAEOPNOTSUPP)
+    )
+}
+
+#[cfg(not(windows))]
+pub fn is_gso_err(_err: &io::Error) -> bool {
+    false
+}
+
+pub fn is_transient_recv_err(err: &io::Error) -> bool {
+    #[cfg(windows)]
+    if matches!(
+        err.raw_os_error(),
+        Some(WinSock::WSAEMSGSIZE | WinSock::WSAENETRESET)
+    ) {
+        return true;
+    }
+
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::Interrupted
+    )
+}
+
 // is_dead_err returns whether the socket has been invalidated by the OS (e.g.
 // after the device has been suspended).
 #[cfg(unix)]
@@ -282,6 +314,38 @@ mod tests {
     use std::time::Duration;
 
     use crate::host::tests::new_host;
+
+    #[test]
+    fn test_is_transient_recv_err() {
+        for (kind, ret) in [
+            (io::ErrorKind::ConnectionRefused, true),
+            (io::ErrorKind::ConnectionReset, true),
+            (io::ErrorKind::HostUnreachable, true),
+            (io::ErrorKind::NetworkUnreachable, true),
+            (io::ErrorKind::Interrupted, true),
+            (io::ErrorKind::NotConnected, false),
+            (io::ErrorKind::BrokenPipe, false),
+        ] {
+            assert_eq!(is_transient_recv_err(&kind.into()), ret, "{kind}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_windows_errs() {
+        for (code, is_transient, is_gso) in [
+            (WinSock::WSAEMSGSIZE, true, false),
+            (WinSock::WSAECONNRESET, true, false),
+            (WinSock::WSAENETRESET, true, false),
+            (WinSock::WSAENOTSOCK, false, false),
+            (WinSock::WSAEINVAL, false, true),
+            (WinSock::WSAEOPNOTSUPP, false, true),
+        ] {
+            let err = io::Error::from_raw_os_error(code);
+            assert_eq!(is_transient_recv_err(&err), is_transient, "{err}");
+            assert_eq!(is_gso_err(&err), is_gso, "{err}");
+        }
+    }
 
     #[tokio::test]
     async fn test_bind_udp() {

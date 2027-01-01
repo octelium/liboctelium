@@ -27,7 +27,7 @@ use tracing::debug;
 use crate::errors::{Error, Result};
 use crate::host::Host;
 use crate::profile::Profile;
-use crate::socket::{allow_fragmentation, bind_udp, is_segmentation_err};
+use crate::socket::{allow_fragmentation, bind_udp, is_gso_err, is_segmentation_err};
 
 pub const MAX_DATAGRAM_SIZE: usize = 2048;
 const MAX_COALESCED_SIZE: usize = 65535;
@@ -39,6 +39,7 @@ pub struct WgSocket {
     state: UdpSocketState,
     is_ipv6: bool,
     is_stalled: AtomicBool,
+    is_gso_disabled: AtomicBool,
 }
 
 // RecvBuffer holds the datagrams of a single receive operation.
@@ -78,6 +79,7 @@ impl WgSocket {
             state,
             is_ipv6,
             is_stalled: AtomicBool::new(false),
+            is_gso_disabled: AtomicBool::new(false),
         })
     }
 
@@ -206,22 +208,31 @@ impl WgSocket {
             return self.do_send(dst, &batch.buf, None).await;
         }
 
-        match self
+        let err = match self
             .do_send(dst, &batch.buf, Some(batch.segment_size))
             .await
         {
-            Err(err) if is_segmentation_err(&err) => {}
+            Err(err) if is_segmentation_err(&err) => err,
             ret => return ret,
-        }
+        };
 
         for pkt in batch.buf.chunks(batch.segment_size) {
             self.do_send(dst, pkt, None).await?;
+        }
+
+        if is_gso_err(&err) {
+            debug!("Could not send the coalesced WireGuard datagrams: {err}");
+            self.is_gso_disabled.store(true, Ordering::Relaxed);
         }
 
         Ok(())
     }
 
     fn get_max_segments(&self) -> usize {
+        if self.is_gso_disabled.load(Ordering::Relaxed) {
+            return 1;
+        }
+
         self.state.max_gso_segments()
     }
 }

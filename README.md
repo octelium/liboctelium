@@ -100,15 +100,22 @@ The `NATIVE` mode requires neither an entitlement nor a signature but the proces
 The DNS keys that it sets belong to the session of the process, so that macOS removes them even if
 the process crashes.
 
-On Windows, only Windows 10 and later are supported. The `NATIVE` mode loads `wintun.dll` from the
+On Windows, only Windows 10 version 2004 (build 19041) and later are supported. The `NATIVE` mode loads `wintun.dll` from the
 directory of the liboctelium library or from that of the application. The adapter, its addresses and
 its routes are removed by Windows along with the process. The queries of the Cluster domains are
 sent to the Cluster DNS servers via a rule of the Name Resolution Policy Table (NRPT) while those of
 the other domains are not affected. Unlike the adapter, the rule outlives a process that crashes, but
-not a reboot, hence the host is supposed to call `octelium_cleanup` once it starts. If the rules are
-managed by the Group Policy of the machine, the Cluster DNS servers are set for the adapter itself and
-Windows can use them for all the domains. In the `HOST` mode, the packets can only be exchanged via
-`read_packets` and `write_packets`.
+not a reboot, hence the host is supposed to call `octelium_cleanup` once it starts. Calling it after
+`octelium_tunnel_free` confirms that the rule is removed. If the rules are managed by the Group Policy
+of the machine or if another tunnel already uses the same domains, the Cluster DNS servers are set for
+the adapter itself and Windows can use them for all the domains, which is reported as an error of the
+connected tunnel. The adapter never registers its addresses in the DNS even if the DNS mode is
+disabled. The adapter is configured again if its addresses or routes are removed by another process or
+by Windows itself (e.g. after a sleep). A route that already belongs to another tunnel is rejected. In
+the `HOST` mode, the packets can only be exchanged via `read_packets` and `write_packets`.
+
+In the `NATIVE` mode, a DNS that cannot be configured does not prevent the tunnel from being connected.
+It is reported as an error of the connected tunnel and it is tried again.
 
 ## Building
 

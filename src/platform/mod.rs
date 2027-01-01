@@ -30,6 +30,7 @@ mod windows;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
@@ -131,7 +132,32 @@ impl Platform {
         }
     }
 
-    // reset is called once the interface no longer exists.
+    pub fn get_err(&self) -> Option<Error> {
+        match self {
+            Platform::Host(_) => None,
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            Platform::Native(p) => p.get_err(),
+        }
+    }
+
+    pub fn get_changes(&self) -> Option<Arc<Notify>> {
+        match self {
+            Platform::Host(_) => None,
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            Platform::Native(p) => p.get_changes(),
+        }
+    }
+
+    pub fn sync(&mut self) -> bool {
+        match self {
+            Platform::Host(_) => false,
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            Platform::Native(p) => tokio::task::block_in_place(|| p.sync()),
+        }
+    }
+
+    // reset is called once the interface no longer exists or before it is
+    // removed.
     pub fn reset(&mut self) {
         match self {
             Platform::Host(_) => {}

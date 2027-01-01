@@ -93,7 +93,8 @@ enum {
 	// must be privileged (i.e. CAP_NET_ADMIN on Linux, root on macOS and an
 	// administrator or LocalSystem on Windows). On Windows, wintun.dll must be in
 	// the directory of the liboctelium library or in that of the application. It
-	// is currently only supported on Linux, macOS and Windows 10 and later.
+	// is currently only supported on Linux, macOS and Windows 10 version 2004 and
+	// later.
 	OCTELIUM_PLATFORM_NATIVE = 1,
 };
 
@@ -153,9 +154,10 @@ enum {
 enum {
 	OCTELIUM_EVENT_STATE = 1,
 	OCTELIUM_EVENT_LOG = 2,
-	// NETWORK means that the OS network interface has been configured. It is
-	// only sent in the NATIVE platform mode since the host already knows it in
-	// the HOST platform mode.
+	// NETWORK means that the OS network interface has been configured or that it
+	// no longer exists, in which case its network_info is NULL. It is only sent in
+	// the NATIVE platform mode since the host already knows it in the HOST
+	// platform mode.
 	OCTELIUM_EVENT_NETWORK = 3,
 };
 
@@ -368,7 +370,8 @@ typedef struct {
 	// State is the current state of the tunnel of an OCTELIUM_EVENT_STATE.
 	uint32_t state;
 	// Error is the code of the last error of an OCTELIUM_EVENT_STATE or
-	// OCTELIUM_OK.
+	// OCTELIUM_OK. It can also be set while the tunnel is connected (e.g. the DNS
+	// could not be configured), in which case liboctelium keeps trying if needed.
 	int32_t error;
 	// LogLevel is the level of an OCTELIUM_EVENT_LOG.
 	uint32_t log_level;
@@ -382,7 +385,8 @@ typedef struct {
 	// Message is the message of an OCTELIUM_EVENT_LOG or the error message of
 	// an OCTELIUM_EVENT_STATE. It can be NULL.
 	const char *message;
-	// NetworkInfo is only set for an OCTELIUM_EVENT_NETWORK.
+	// NetworkInfo is only set for an OCTELIUM_EVENT_NETWORK. It is NULL once the
+	// interface no longer exists.
 	const octelium_network_info_t *network_info;
 } octelium_event_t;
 
@@ -424,7 +428,8 @@ typedef void (*octelium_request_fn)(void *ctx, uint64_t request_id,
 
 // octelium_protect_socket_fn excludes a transport socket from the tunnel
 // before it is used (i.e. VpnService.protect on Android). The socket is a file
-// descriptor or a SOCKET on Windows. It returns zero on success.
+// descriptor or a SOCKET on Windows whose bits are preserved. It returns zero
+// on success.
 typedef int32_t (*octelium_protect_socket_fn)(void *ctx, intptr_t socket);
 
 // octelium_read_packets_fn asks the host to read the next packets of the tunnel
@@ -449,8 +454,9 @@ typedef struct {
 	// ProtectSocket is optional.
 	octelium_protect_socket_fn protect_socket;
 	// ReadPackets and WritePackets are set by the hosts whose tunnel interface
-	// has no file descriptor (i.e. iOS and macOS). They are only supported in the
-	// HOST platform mode and they must be set together.
+	// has no file descriptor (i.e. iOS, macOS and Windows). They are only
+	// supported in the HOST platform mode and they must be set together. They are
+	// required in the HOST platform mode on Windows.
 	octelium_read_packets_fn read_packets;
 	octelium_write_packets_fn write_packets;
 	uint32_t platform;
@@ -514,7 +520,9 @@ int32_t octelium_tunnel_get_stats(uint64_t tunnel, octelium_stats_t *stats);
 
 // octelium_tunnel_free stops the tunnel and releases all its resources. It
 // abandons all the pending requests. In the NATIVE platform mode, it also
-// removes the tunnel interface and reverts the DNS configuration.
+// removes the tunnel interface and reverts the DNS configuration. Whatever could
+// not be reverted, including what belongs to the previous processes, can be
+// removed afterwards via octelium_cleanup, which reports whether it succeeds.
 void octelium_tunnel_free(uint64_t tunnel);
 
 int32_t octelium_cleanup(void);

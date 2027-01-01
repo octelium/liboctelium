@@ -27,7 +27,7 @@ use tracing::debug;
 
 use super::command::{Output, run_command};
 use super::native::Interface;
-use crate::config::DNSConfig;
+use crate::config::{DNSConfig, NetworkConfig};
 use crate::errors::{Error, Result};
 use crate::tun::create_utun;
 
@@ -114,8 +114,8 @@ impl Interface for OSInterface {
         &self.name
     }
 
-    fn set_up(&mut self, mtu: u32) -> Result<()> {
-        self.run_ifconfig(&["mtu", &mtu.to_string(), "up"])
+    fn set_up(&mut self, cfg: &NetworkConfig) -> Result<()> {
+        self.run_ifconfig(&["mtu", &cfg.mtu.to_string(), "up"])
             .map_err(|e| Error::platform(format!("Could not set the TUN device up: {e}")))
     }
 
@@ -188,7 +188,7 @@ impl Interface for OSInterface {
         Err(get_err(&stderr))
     }
 
-    fn set_dns(&mut self, dns: &DNSConfig) -> Result<()> {
+    fn set_dns(&mut self, dns: &DNSConfig) -> Result<Option<Error>> {
         let key = self.get_dns_key();
 
         if self.store.is_none() {
@@ -209,18 +209,20 @@ impl Interface for OSInterface {
             return Err(Error::platform(format!("Could not set the key: {key}")));
         }
 
-        Ok(())
+        Ok(None)
     }
 
-    fn unset_dns(&mut self) {
+    fn unset_dns(&mut self) -> Result<()> {
         let Some(store) = self.store.take() else {
-            return;
+            return Ok(());
         };
 
         let key = self.get_dns_key();
         if !store.0.remove(key.as_str()) {
             debug!("Could not remove the key: {key}");
         }
+
+        Ok(())
     }
 }
 

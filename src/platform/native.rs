@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+
 use ipnetwork::IpNetwork;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -24,7 +27,7 @@ use super::macos::OSInterface;
 #[cfg(windows)]
 use super::windows::OSInterface;
 use crate::config::{DNSConfig, NetworkConfig};
-use crate::errors::Result;
+use crate::errors::{Error, Result};
 use crate::tun::TunHandle;
 
 // Interface is a TUN interface of the OS. Deleting an address or a route that
@@ -32,7 +35,7 @@ use crate::tun::TunHandle;
 pub trait Interface {
     fn name(&self) -> &str;
 
-    fn set_up(&mut self, mtu: u32) -> Result<()>;
+    fn set_up(&mut self, cfg: &NetworkConfig) -> Result<()>;
 
     fn add_address(&mut self, addr: &IpNetwork) -> Result<()>;
 
@@ -42,9 +45,29 @@ pub trait Interface {
 
     fn delete_route(&mut self, route: &IpNetwork) -> Result<()>;
 
-    fn set_dns(&mut self, dns: &DNSConfig) -> Result<()>;
+    fn set_dns(&mut self, dns: &DNSConfig) -> Result<Option<Error>>;
 
-    fn unset_dns(&mut self);
+    fn unset_dns(&mut self) -> Result<()>;
+
+    fn is_up(&self) -> bool {
+        true
+    }
+
+    fn has_address(&self, _addr: &IpNetwork) -> bool {
+        true
+    }
+
+    fn has_route(&self, _route: &IpNetwork) -> bool {
+        true
+    }
+
+    fn has_dns(&self) -> bool {
+        true
+    }
+
+    fn get_changes(&self) -> Option<Arc<Notify>> {
+        None
+    }
 }
 
 pub struct NativePlatform {
@@ -61,6 +84,8 @@ struct Device<T> {
     addresses: Vec<IpNetwork>,
     routes: Vec<IpNetwork>,
     dns: Option<DNSConfig>,
+    dns_err: Option<Error>,
+    is_dns_stale: bool,
 }
 
 impl NativePlatform {
@@ -106,10 +131,25 @@ impl NativePlatform {
         self.dev.as_ref().map(|dev| dev.get_network_info())
     }
 
-    // reset forgets the interface once it no longer exists.
+    pub fn get_err(&self) -> Option<Error> {
+        self.dev.as_ref().and_then(|dev| dev.dns_err.clone())
+    }
+
+    pub fn get_changes(&self) -> Option<Arc<Notify>> {
+        self.dev.as_ref().and_then(|dev| dev.iface.get_changes())
+    }
+
+    pub fn sync(&mut self) -> bool {
+        self.dev.as_mut().is_some_and(|dev| dev.sync())
+    }
+
+    // reset forgets the interface once it no longer exists or before it is
+    // removed.
     pub fn reset(&mut self) {
-        if let Some(mut dev) = self.dev.take() {
-            dev.unset_dns();
+        if let Some(mut dev) = self.dev.take()
+            && let Err(err) = dev.unset_dns()
+        {
+            warn!("{err}");
         }
     }
 }
@@ -122,6 +162,8 @@ impl<T: Interface> Device<T> {
             addresses: Vec::new(),
             routes: Vec::new(),
             dns: None,
+            dns_err: None,
+            is_dns_stale: false,
         }
     }
 
@@ -134,33 +176,44 @@ impl<T: Interface> Device<T> {
     }
 
     fn is_applied(&self, cfg: &NetworkConfig) -> bool {
-        NetworkConfig {
-            addresses: self.addresses.clone(),
-            routes: self.routes.clone(),
-            dns: self.dns.clone(),
-            mtu: self.mtu,
-        }
-        .is_equivalent(cfg)
+        !self.is_dns_stale
+            && NetworkConfig {
+                addresses: self.addresses.clone(),
+                routes: self.routes.clone(),
+                dns: self.dns.clone(),
+                mtu: self.mtu,
+            }
+            .is_equivalent(cfg)
     }
 
-    fn delete_address(&mut self, addr: &IpNetwork) {
+    fn delete_address(&mut self, addr: &IpNetwork) -> Result<()> {
         debug!("Deleting addr: {addr}");
-        match self.iface.delete_address(addr) {
-            Ok(()) => self.addresses.retain(|a| a != addr),
-            Err(err) => warn!("{err}"),
-        }
+        self.iface.delete_address(addr)?;
+        self.addresses.retain(|a| a != addr);
+
+        Ok(())
+    }
+
+    fn delete_route(&mut self, route: &IpNetwork) -> Result<()> {
+        debug!("Deleting route: {route}");
+        self.iface.delete_route(route)?;
+        self.routes.retain(|r| r != route);
+
+        Ok(())
     }
 
     fn apply(&mut self, cfg: &NetworkConfig) -> Result<()> {
+        let mut ret = Ok(());
+
         if self.mtu != cfg.mtu {
             debug!("Setting dev up");
-            self.iface.set_up(cfg.mtu)?;
+            self.iface.set_up(cfg)?;
             self.mtu = cfg.mtu;
         }
 
         for addr in get_diff(&self.addresses, &cfg.addresses) {
             if cfg.addresses.iter().any(|a| a.ip() == addr.ip()) {
-                self.delete_address(&addr);
+                self.delete_address(&addr)?;
             }
         }
 
@@ -171,7 +224,7 @@ impl<T: Interface> Device<T> {
         }
 
         for addr in get_diff(&self.addresses, &cfg.addresses) {
-            self.delete_address(&addr);
+            ret = ret.and(self.delete_address(&addr));
         }
 
         for route in get_diff(&cfg.routes, &self.routes) {
@@ -181,45 +234,79 @@ impl<T: Interface> Device<T> {
         }
 
         for route in get_diff(&self.routes, &cfg.routes) {
-            debug!("Deleting route: {route}");
-            match self.iface.delete_route(&route) {
-                Ok(()) => self.routes.retain(|r| *r != route),
-                Err(err) => warn!("{err}"),
-            }
+            ret = ret.and(self.delete_route(&route));
         }
 
-        if self.dns != cfg.dns {
-            self.set_dns(cfg.dns.as_ref());
+        if self.dns != cfg.dns || self.is_dns_stale {
+            self.dns_err = self.set_dns(cfg.dns.as_ref()).unwrap_or_else(Some);
+        } else if cfg.dns.is_none() {
+            self.dns_err = None;
         }
 
-        Ok(())
+        ret
     }
 
     // set_dns keeps the current DNS config unset on failure so that it is set
     // again once the next config is applied.
-    fn set_dns(&mut self, dns: Option<&DNSConfig>) {
-        self.unset_dns();
+    fn set_dns(&mut self, dns: Option<&DNSConfig>) -> Result<Option<Error>> {
+        self.unset_dns()?;
 
         let Some(dns) = dns else {
             debug!("Ignoring setting DNS");
-            return;
+            return Ok(None);
         };
 
         debug!("Setting DNS servers: {:?}", dns.servers);
 
         match self.iface.set_dns(dns) {
-            Ok(()) => self.dns = Some(dns.clone()),
+            Ok(ret) => {
+                self.dns = Some(dns.clone());
+                Ok(ret)
+            }
             Err(err) => {
-                warn!("Could not set the DNS: {err}");
-                self.iface.unset_dns();
+                self.is_dns_stale = true;
+                if let Err(err) = self.unset_dns() {
+                    debug!("{err}");
+                }
+                Err(Error::new(
+                    err.code(),
+                    format!("Could not set the DNS: {}", err.message()),
+                ))
             }
         }
     }
 
-    fn unset_dns(&mut self) {
+    fn unset_dns(&mut self) -> Result<()> {
         if self.dns.take().is_some() {
-            self.iface.unset_dns();
+            self.is_dns_stale = true;
         }
+
+        if self.is_dns_stale {
+            self.iface.unset_dns()?;
+            self.is_dns_stale = false;
+        }
+
+        Ok(())
+    }
+
+    fn sync(&mut self) -> bool {
+        let is_up = self.iface.is_up();
+        let n = self.addresses.len() + self.routes.len();
+
+        self.addresses.retain(|a| self.iface.has_address(a));
+        self.routes.retain(|r| self.iface.has_route(r));
+
+        if !is_up {
+            self.mtu = 0;
+        }
+
+        let has_dns = self.dns.is_none() || (is_up && self.iface.has_dns());
+        if !has_dns {
+            self.dns = None;
+            self.is_dns_stale = true;
+        }
+
+        !is_up || !has_dns || self.addresses.len() + self.routes.len() != n
     }
 }
 
@@ -231,12 +318,12 @@ fn get_diff(a: &[IpNetwork], b: &[IpNetwork]) -> Vec<IpNetwork> {
 mod tests {
     use super::*;
 
-    use crate::errors::Error;
-
     #[derive(Default)]
     struct FakeInterface {
         calls: Vec<String>,
         failing: Vec<String>,
+        missing: Vec<String>,
+        dns_err: Option<Error>,
     }
 
     impl FakeInterface {
@@ -247,6 +334,10 @@ mod tests {
             self.calls.push(arg);
             Ok(())
         }
+
+        fn has(&self, arg: &str) -> bool {
+            !self.missing.iter().any(|m| m == arg)
+        }
     }
 
     impl Interface for FakeInterface {
@@ -254,8 +345,8 @@ mod tests {
             "fake0"
         }
 
-        fn set_up(&mut self, mtu: u32) -> Result<()> {
-            self.call(format!("up {mtu}"))
+        fn set_up(&mut self, cfg: &NetworkConfig) -> Result<()> {
+            self.call(format!("up {}", cfg.mtu))
         }
 
         fn add_address(&mut self, addr: &IpNetwork) -> Result<()> {
@@ -274,12 +365,29 @@ mod tests {
             self.call(format!("-route {route}"))
         }
 
-        fn set_dns(&mut self, dns: &DNSConfig) -> Result<()> {
-            self.call(format!("dns {:?}", dns.servers))
+        fn set_dns(&mut self, dns: &DNSConfig) -> Result<Option<Error>> {
+            self.call(format!("dns {:?}", dns.servers))?;
+            Ok(self.dns_err.clone())
         }
 
-        fn unset_dns(&mut self) {
-            self.calls.push("-dns".to_string());
+        fn unset_dns(&mut self) -> Result<()> {
+            self.call("-dns".to_string())
+        }
+
+        fn is_up(&self) -> bool {
+            self.has("up")
+        }
+
+        fn has_address(&self, addr: &IpNetwork) -> bool {
+            self.has(&format!("addr {addr}"))
+        }
+
+        fn has_route(&self, route: &IpNetwork) -> bool {
+            self.has(&format!("route {route}"))
+        }
+
+        fn has_dns(&self) -> bool {
+            self.has("dns")
         }
     }
 
@@ -364,23 +472,102 @@ mod tests {
         );
         assert!(!dev.get_network_info().is_dns_configured);
         assert!(!dev.is_applied(&cfg));
+        assert!(dev.dns_err.is_some());
 
         dev.iface.failing.clear();
         dev.apply(&cfg).unwrap();
         assert_eq!(std::mem::take(&mut dev.iface.calls), ["dns [10.1.0.53]"]);
         assert!(dev.get_network_info().is_dns_configured);
         assert!(dev.is_applied(&cfg));
+        assert!(dev.dns_err.is_none());
 
-        dev.iface.failing = vec!["-route 10.1.0.0/16".to_string()];
-        let cfg = get_config(&["10.0.0.1/32"], &["10.2.0.0/16"], None);
-        dev.apply(&cfg).unwrap();
+        dev.iface.failing = vec![
+            "-addr 10.0.0.1/32".to_string(),
+            "-route 10.1.0.0/16".to_string(),
+        ];
+        let cfg = get_config(&["10.0.0.2/32"], &["10.2.0.0/16"], None);
+        let err = dev.apply(&cfg).unwrap_err();
+        assert_eq!(err.message(), "-addr 10.0.0.1/32");
         assert!(!dev.is_applied(&cfg));
+        assert_eq!(
+            std::mem::take(&mut dev.iface.calls),
+            ["addr 10.0.0.2/32", "route 10.2.0.0/16", "-dns"]
+        );
 
         dev.iface.failing.clear();
-        dev.iface.calls.clear();
         dev.apply(&cfg).unwrap();
-        assert_eq!(dev.iface.calls, ["-route 10.1.0.0/16"]);
+        assert_eq!(dev.iface.calls, ["-addr 10.0.0.1/32", "-route 10.1.0.0/16"]);
         assert!(dev.is_applied(&cfg));
+    }
+
+    #[test]
+    fn test_device_dns_failure() {
+        let mut dev = Device::new(FakeInterface::default());
+        dev.iface.dns_err = Some(Error::platform("degraded"));
+
+        let cfg = get_config(&[], &[], Some("10.1.0.53"));
+        dev.apply(&cfg).unwrap();
+        assert!(dev.is_applied(&cfg));
+        assert!(dev.get_network_info().is_dns_configured);
+        assert_eq!(dev.dns_err.as_ref().unwrap().message(), "degraded");
+
+        dev.iface.failing = vec!["-dns".to_string()];
+        dev.iface.calls.clear();
+        let cfg = get_config(&[], &[], None);
+        dev.apply(&cfg).unwrap();
+        assert!(!dev.is_applied(&cfg));
+        assert!(!dev.get_network_info().is_dns_configured);
+        assert_eq!(dev.dns_err.as_ref().unwrap().message(), "-dns");
+
+        dev.iface.failing.clear();
+        dev.apply(&cfg).unwrap();
+        assert_eq!(std::mem::take(&mut dev.iface.calls), ["-dns"]);
+        assert!(dev.is_applied(&cfg));
+        assert!(dev.dns_err.is_none());
+
+        dev.apply(&cfg).unwrap();
+        dev.unset_dns().unwrap();
+        assert!(dev.iface.calls.is_empty());
+
+        dev.iface.failing = vec!["dns [10.1.0.53]".to_string()];
+        dev.apply(&get_config(&[], &[], Some("10.1.0.53"))).unwrap();
+        assert!(dev.dns_err.is_some());
+        dev.apply(&cfg).unwrap();
+        assert!(dev.dns_err.is_none());
+    }
+
+    #[test]
+    fn test_device_sync() {
+        let mut dev = Device::new(FakeInterface::default());
+        let cfg = get_config(
+            &["10.0.0.1/32", "fdee::1/128"],
+            &["10.1.0.0/16", "10.2.0.0/16"],
+            Some("10.1.0.53"),
+        );
+        dev.apply(&cfg).unwrap();
+        assert!(!dev.sync());
+        assert!(dev.is_applied(&cfg));
+
+        for (missing, calls) in [
+            (vec!["addr fdee::1/128"], vec!["addr fdee::1/128"]),
+            (vec!["route 10.1.0.0/16"], vec!["route 10.1.0.0/16"]),
+            (vec!["dns"], vec!["-dns", "dns [10.1.0.53]"]),
+            (
+                vec!["up", "addr 10.0.0.1/32"],
+                vec!["up 1280", "addr 10.0.0.1/32", "-dns", "dns [10.1.0.53]"],
+            ),
+        ] {
+            dev.iface.missing = missing.iter().map(|m| m.to_string()).collect();
+            dev.iface.calls.clear();
+            assert!(dev.sync(), "{missing:?}");
+            assert!(!dev.is_applied(&cfg));
+
+            dev.iface.missing.clear();
+            dev.apply(&cfg).unwrap();
+            assert_eq!(dev.iface.calls, calls);
+            assert!(dev.is_applied(&cfg));
+            assert!(!dev.sync());
+        }
     }
 
     #[test]
@@ -403,5 +590,11 @@ mod tests {
             ]
         );
         assert!(dev.is_applied(&cfg));
+
+        dev.iface.failing = vec!["-addr 10.0.0.1/24".to_string()];
+        dev.iface.calls.clear();
+        let cfg = get_config(&["10.0.0.1/32", "fdee::2/128"], &[], None);
+        assert!(dev.apply(&cfg).is_err());
+        assert!(dev.iface.calls.is_empty());
     }
 }

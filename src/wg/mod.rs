@@ -42,7 +42,7 @@ use crate::network::{NetworkState, get_reconnect_backoff};
 use crate::profile::Profile;
 use crate::resolve::{Endpoints, Resolver};
 use crate::routes::RouteTable;
-use crate::socket::is_dead_err;
+use crate::socket::{is_dead_err, is_transient_recv_err};
 use crate::transport::{TransportCtx, TransportStatus, get_no_gateway_err};
 use crate::tun::{IpPacket, MAX_WRITE_PACKETS, PACKET_BUF_SIZE, Tun};
 
@@ -889,14 +889,8 @@ impl Runner {
     }
 
     fn on_recv_err(&mut self, err: io::Error) {
-        match err.kind() {
-            // The errors of the previously sent datagrams.
-            io::ErrorKind::ConnectionRefused
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::HostUnreachable
-            | io::ErrorKind::NetworkUnreachable
-            | io::ErrorKind::Interrupted => {}
-            _ => self.on_socket_dead(err),
+        if !is_transient_recv_err(&err) {
+            self.on_socket_dead(err);
         }
     }
 

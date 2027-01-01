@@ -15,14 +15,14 @@
 use std::time::Duration;
 
 #[cfg(windows)]
-use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+use windows_sys::Win32::Media::{TIMERR_NOERROR, timeBeginPeriod, timeEndPeriod};
 #[cfg(windows)]
 use windows_sys::Win32::System::WindowsProgramming::{
     QueryInterruptTimePrecise, QueryUnbiasedInterruptTimePrecise,
 };
 
 #[cfg(any(target_os = "ios", target_os = "macos"))]
-const CLOCK_ID: libc::clockid_t = libc::CLOCK_MONOTONIC;
+const CLOCK_ID: libc::clockid_t = libc::CLOCK_MONOTONIC_RAW;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const CLOCK_ID: libc::clockid_t = libc::CLOCK_BOOTTIME;
 #[cfg(all(
@@ -87,22 +87,27 @@ fn get_time(query: unsafe extern "system" fn(*mut u64)) -> Duration {
 }
 
 #[cfg(windows)]
-pub struct TimerResolution;
+pub struct TimerResolution {
+    is_set: bool,
+}
 
 #[cfg(windows)]
 impl TimerResolution {
     const PERIOD_MS: u32 = 1;
 
     pub fn new() -> TimerResolution {
-        unsafe { timeBeginPeriod(TimerResolution::PERIOD_MS) };
-        TimerResolution
+        TimerResolution {
+            is_set: unsafe { timeBeginPeriod(TimerResolution::PERIOD_MS) } == TIMERR_NOERROR,
+        }
     }
 }
 
 #[cfg(windows)]
 impl Drop for TimerResolution {
     fn drop(&mut self) {
-        unsafe { timeEndPeriod(TimerResolution::PERIOD_MS) };
+        if self.is_set {
+            unsafe { timeEndPeriod(TimerResolution::PERIOD_MS) };
+        }
     }
 }
 
@@ -159,7 +164,8 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn test_timer_resolution() {
-        let _resolution = TimerResolution::new();
+        let resolution = TimerResolution::new();
+        assert!(resolution.is_set);
 
         let start = std::time::Instant::now();
         for _ in 0..50 {

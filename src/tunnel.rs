@@ -37,6 +37,7 @@ use crate::tun::{Flow, Tun};
 
 // CLOSE_TIMEOUT is enough for the transport and the interface to be cleaned up.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+const TRANSPORT_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 const MAX_BLOCKING_THREADS: usize = 4;
@@ -44,6 +45,8 @@ const BLOCKING_THREAD_KEEPALIVE: Duration = Duration::from_secs(2);
 
 const RETRY_BACKOFF_MIN: Duration = Duration::from_secs(2);
 const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(120);
+
+const SYNC_DELAY: Duration = Duration::from_secs(1);
 
 pub struct Opts {
     pub platform: PlatformMode,
@@ -133,6 +136,7 @@ impl Tunnel {
             sent: None,
             retry_at: None,
             retries: 0,
+            sync_at: None,
         };
 
         let handle = runtime.spawn(controller.run(cancel.clone()));
@@ -237,10 +241,18 @@ impl Tunnel {
         let runtime = lock(&self.runtime).take();
 
         if let Some(runtime) = runtime {
+            let logger = self.logger.clone();
             let shutdown = move || {
                 if let Some(controller) = controller {
-                    let _ = runtime
+                    let ret = runtime
                         .block_on(async { tokio::time::timeout(CLOSE_TIMEOUT, controller).await });
+                    match ret {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            logger.run(|| warn!("The tunnel has unexpectedly exited: {err}"))
+                        }
+                        Err(_) => logger.run(|| warn!("Timed out closing the tunnel")),
+                    }
                 }
                 runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
             };
@@ -292,6 +304,7 @@ struct Controller {
     sent: Option<(State, Option<Error>, u64)>,
     retry_at: Option<Instant>,
     retries: u32,
+    sync_at: Option<Instant>,
 }
 
 impl Controller {
@@ -307,6 +320,8 @@ impl Controller {
 
     async fn do_run(&mut self) {
         loop {
+            let changes = self.platform.get_changes();
+
             tokio::select! {
                 biased;
                 res = self.config_rx.changed() => {
@@ -344,11 +359,10 @@ impl Controller {
                     }
                 }, if self.net_cfg.is_some() => {
                     warn!("The TUN device is no longer usable");
-                    self.platform.reset();
+                    self.reset_platform();
                     if let Some(tun) = &self.tun {
                         tun.release();
                     }
-                    self.net_cfg = None;
                     self.set_err(Error::platform("The TUN device is no longer usable"));
                 }
                 _ = async {
@@ -370,6 +384,27 @@ impl Controller {
                     debug!("Applying the tunnel config again");
                     self.reconcile().await;
                 }
+                _ = async {
+                    match &changes {
+                        Some(changes) => changes.notified().await,
+                        None => std::future::pending().await,
+                    }
+                }, if self.sync_at.is_none() => {
+                    self.sync_at = Some(Instant::now() + SYNC_DELAY);
+                }
+                _ = async {
+                    match self.sync_at {
+                        Some(t) => tokio::time::sleep_until(t).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.sync_at = None;
+                    if self.net_cfg.is_some() && self.platform.sync() {
+                        warn!("The TUN device has been modified. Applying the tunnel config again");
+                        self.is_stale = true;
+                        self.reconcile().await;
+                    }
+                }
             }
         }
     }
@@ -383,9 +418,17 @@ impl Controller {
 
         match self.do_reconcile(&cfg).await {
             Ok(()) => {
-                self.err = None;
                 self.applied = cfg.revision;
-                self.retries = 0;
+                self.err = self.platform.get_err();
+                if let Some(err) = &self.err {
+                    warn!("The tunnel config is not completely applied: {err}");
+                }
+
+                if self.is_stale {
+                    self.schedule_retry();
+                } else {
+                    self.retries = 0;
+                }
                 self.update_state();
             }
             Err(err) => {
@@ -401,14 +444,31 @@ impl Controller {
         if self.tun.is_none() {
             self.state = State::Failed;
         } else {
-            self.retries += 1;
-            self.retry_at = Some(
-                Instant::now() + get_backoff(self.retries, RETRY_BACKOFF_MIN, RETRY_BACKOFF_MAX),
-            );
+            self.schedule_retry();
         }
 
         self.err = Some(err);
         self.update_state();
+    }
+
+    fn schedule_retry(&mut self) {
+        self.retries += 1;
+        self.retry_at =
+            Some(Instant::now() + get_backoff(self.retries, RETRY_BACKOFF_MIN, RETRY_BACKOFF_MAX));
+    }
+
+    fn reset_platform(&mut self) {
+        self.platform.reset();
+        self.net_cfg = None;
+        self.update_network_info();
+    }
+
+    fn update_network_info(&mut self) {
+        let info = self.platform.get_network_info();
+        if self.network_info != info {
+            self.network_info = info.clone();
+            self.host.send_network(info);
+        }
     }
 
     async fn do_reconcile(&mut self, cfg: &Config) -> Result<()> {
@@ -461,7 +521,11 @@ impl Controller {
 
     async fn apply_network_config(&mut self, net_cfg: NetworkConfig) -> Result<()> {
         self.is_stale = true;
-        let handle = self.platform.apply(&net_cfg).await?;
+        let ret = self.platform.apply(&net_cfg).await;
+        if ret.is_err() {
+            self.update_network_info();
+        }
+        let handle = ret?;
 
         if let Some(handle) = handle {
             let res = match &self.tun {
@@ -473,8 +537,7 @@ impl Controller {
             };
 
             if let Err(err) = res {
-                self.platform.reset();
-                self.net_cfg = None;
+                self.reset_platform();
                 return Err(err);
             }
         } else if self.tun.is_none()
@@ -485,14 +548,7 @@ impl Controller {
 
         self.is_stale = !self.platform.is_applied(&net_cfg);
         self.net_cfg = Some(net_cfg);
-
-        let info = self.platform.get_network_info();
-        if self.network_info != info {
-            self.network_info = info.clone();
-            if let Some(info) = info {
-                self.host.send_network(info);
-            }
-        }
+        self.update_network_info();
 
         Ok(())
     }
@@ -557,8 +613,14 @@ impl Controller {
     async fn close(mut self) {
         debug!("Closing dev controller");
 
-        self.stop_transport().await;
         self.platform.reset();
+
+        if tokio::time::timeout(TRANSPORT_CLOSE_TIMEOUT, self.stop_transport())
+            .await
+            .is_err()
+        {
+            warn!("Timed out closing the transport");
+        }
 
         if let Some(tun) = self.tun.take() {
             tun.close();

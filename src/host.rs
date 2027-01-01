@@ -117,7 +117,7 @@ enum Message {
         created_at: i64,
     },
     Network {
-        info: NetworkInfo,
+        info: Option<NetworkInfo>,
         created_at: i64,
     },
     Request {
@@ -252,7 +252,7 @@ impl Host {
         });
     }
 
-    pub fn send_network(&self, info: NetworkInfo) {
+    pub fn send_network(&self, info: Option<NetworkInfo>) {
         self.push(Message::Network {
             info,
             created_at: now_unix_ms(),
@@ -479,12 +479,14 @@ impl Host {
                 unsafe { (self.cb.on_event)(self.cb.ctx, &ev) };
             }
             Message::Network { info, created_at } => {
-                let device_name = to_cstring(&info.device_name);
-                let info = octelium_network_info_t {
-                    device_name: device_name.as_ptr(),
-                    mtu: info.mtu,
-                    is_dns_configured: info.is_dns_configured as u8,
-                };
+                let device_name = info.as_ref().map(|info| to_cstring(&info.device_name));
+                let info = info.as_ref().zip(device_name.as_ref()).map(|(info, name)| {
+                    octelium_network_info_t {
+                        device_name: name.as_ptr(),
+                        mtu: info.mtu,
+                        is_dns_configured: info.is_dns_configured as u8,
+                    }
+                });
                 let ev = octelium_event_t {
                     typ: OCTELIUM_EVENT_NETWORK,
                     state: 0,
@@ -493,7 +495,9 @@ impl Host {
                     created_at,
                     revision: 0,
                     message: std::ptr::null(),
-                    network_info: &info,
+                    network_info: info
+                        .as_ref()
+                        .map_or(std::ptr::null(), |info| info as *const _),
                 };
 
                 unsafe { (self.cb.on_event)(self.cb.ctx, &ev) };
@@ -886,11 +890,11 @@ pub mod tests {
         });
         for mtu in 1280..1290 {
             q.push(Message::Network {
-                info: NetworkInfo {
+                info: Some(NetworkInfo {
                     device_name: "octelium".to_string(),
                     mtu,
                     is_dns_configured: false,
-                },
+                }),
                 created_at: 0,
             });
         }
@@ -901,7 +905,7 @@ pub mod tests {
         while let Some(msg) = q.pop() {
             match msg {
                 Message::State { created_at, .. } => last_created_at = created_at,
-                Message::Network { info, .. } => mtu = info.mtu,
+                Message::Network { info, .. } => mtu = info.map_or(0, |info| info.mtu),
                 _ => {}
             }
         }

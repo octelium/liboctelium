@@ -206,6 +206,11 @@ unsafe fn get_opts(opts: *const octelium_tunnel_opts_t) -> Result<(Callbacks, Op
     };
 
     let flow = match (opts.read_packets, opts.write_packets) {
+        (None, None) if cfg!(windows) && platform == PlatformMode::Host => {
+            return Err(Error::invalid_argument(
+                "The read_packets and write_packets callbacks must be set in the HOST platform mode on Windows",
+            ));
+        }
         (None, None) => None,
         (Some(read_packets), Some(write_packets)) if platform == PlatformMode::Host => {
             Some(FlowCallbacks {

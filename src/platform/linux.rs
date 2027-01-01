@@ -26,7 +26,7 @@ use tracing::debug;
 use super::command::run_command;
 use super::native::Interface;
 use super::netlink::Netlink;
-use crate::config::DNSConfig;
+use crate::config::{DNSConfig, NetworkConfig};
 use crate::errors::{Error, Result};
 
 const DEV_TUN_PATH: &CStr = c"/dev/net/tun";
@@ -41,6 +41,7 @@ pub struct OSInterface {
     name: String,
     index: u32,
     nl: Netlink,
+    has_dns: bool,
     cancel: CancellationToken,
 }
 
@@ -63,6 +64,7 @@ impl OSInterface {
             name,
             nl: Netlink::new()
                 .map_err(|e| Error::platform(format!("Could not open netlink: {e}")))?,
+            has_dns: false,
             cancel,
         };
 
@@ -88,9 +90,9 @@ impl Interface for OSInterface {
         &self.name
     }
 
-    fn set_up(&mut self, mtu: u32) -> Result<()> {
+    fn set_up(&mut self, cfg: &NetworkConfig) -> Result<()> {
         self.nl
-            .set_link_up(self.index, mtu)
+            .set_link_up(self.index, cfg.mtu)
             .map_err(|e| Error::platform(format!("Could not set the TUN device up: {e}")))
     }
 
@@ -131,7 +133,7 @@ impl Interface for OSInterface {
             .map_err(|e| Error::platform(format!("Could not delete the route: {route}: {e}")))
     }
 
-    fn set_dns(&mut self, dns: &DNSConfig) -> Result<()> {
+    fn set_dns(&mut self, dns: &DNSConfig) -> Result<Option<Error>> {
         let servers: Vec<String> = dns.servers.iter().map(|s| s.to_string()).collect();
         let mut domains = dns.search_domains.clone();
         if dns.match_all_domains {
@@ -139,6 +141,7 @@ impl Interface for OSInterface {
         }
 
         self.run_resolvectl("dns", &servers, &self.cancel)?;
+        self.has_dns = true;
         self.run_resolvectl("domain", &domains, &self.cancel)?;
 
         let default_route = if dns.match_all_domains { "yes" } else { "no" };
@@ -148,13 +151,21 @@ impl Interface for OSInterface {
             debug!("Could not set the resolvectl default-route: {err}");
         }
 
-        Ok(())
+        Ok(None)
     }
 
-    fn unset_dns(&mut self) {
-        if let Err(err) = self.run_resolvectl("revert", &[], &CancellationToken::new()) {
-            debug!("Could not revert the systemd-resolved config: {err}");
+    fn unset_dns(&mut self) -> Result<()> {
+        if !self.has_dns {
+            return Ok(());
         }
+
+        self.run_resolvectl("revert", &[], &CancellationToken::new())
+            .map_err(|e| {
+                Error::platform(format!("Could not revert the systemd-resolved config: {e}"))
+            })?;
+        self.has_dns = false;
+
+        Ok(())
     }
 }
 

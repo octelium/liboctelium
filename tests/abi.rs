@@ -248,8 +248,8 @@ fn test_cleanup() {
 fn test_tunnel_new() {
     let host = TestHost::new();
     let opts = octelium_tunnel_opts_t {
-        read_packets: None,
-        write_packets: None,
+        read_packets: cfg!(windows).then_some(read_packets_noop),
+        write_packets: cfg!(windows).then_some(write_packets_noop),
         ..host.get_opts()
     };
     let mut tunnel = 7;
@@ -281,8 +281,18 @@ fn test_tunnel_new() {
 
     let mut invalid = opts;
     invalid.read_packets = Some(read_packets_noop);
+    invalid.write_packets = None;
     let ret = unsafe { octelium_tunnel_new(OCTELIUM_ABI_VERSION, &invalid, &mut tunnel) };
     assert_eq!(ret, OCTELIUM_ERR_INVALID_ARGUMENT);
+
+    #[cfg(windows)]
+    {
+        invalid.read_packets = None;
+        let ret = unsafe { octelium_tunnel_new(OCTELIUM_ABI_VERSION, &invalid, &mut tunnel) };
+        assert_eq!(ret, OCTELIUM_ERR_INVALID_ARGUMENT);
+        assert!(get_last_error().contains("Windows"), "{}", get_last_error());
+        invalid.read_packets = Some(read_packets_noop);
+    }
 
     invalid.write_packets = Some(write_packets_noop);
     invalid.platform = OCTELIUM_PLATFORM_NATIVE;
@@ -485,6 +495,7 @@ fn test_complete_request() {
 
 // test_platform_failure checks that the tunnel fails whenever the host
 // cannot establish the tunnel interface.
+#[cfg(unix)]
 #[test]
 fn test_platform_failure() {
     let host = TestHost::new();
@@ -512,17 +523,14 @@ fn test_platform_failure() {
     assert_eq!(st.state, OCTELIUM_STATE_FAILED);
 
     // The host retries with a valid TUN file descriptor.
-    #[cfg(unix)]
-    {
-        let tun = TunPair::new();
-        host.set_tun(&tun);
+    let tun = TunPair::new();
+    host.set_tun(&tun);
 
-        let revision = get_valid_spec().apply_revision(tunnel);
-        let ev = host.wait_revision(revision, TIMEOUT);
-        assert_eq!(ev.state, OCTELIUM_STATE_CONNECTING, "{ev:?}");
-        assert_eq!(ev.error, OCTELIUM_OK, "{ev:?}");
-        assert_eq!(get_stats(tunnel).revision, revision);
-    }
+    let revision = get_valid_spec().apply_revision(tunnel);
+    let ev = host.wait_revision(revision, TIMEOUT);
+    assert_eq!(ev.state, OCTELIUM_STATE_CONNECTING, "{ev:?}");
+    assert_eq!(ev.error, OCTELIUM_OK, "{ev:?}");
+    assert_eq!(get_stats(tunnel).revision, revision);
 
     let pkt = octelium_packet_t {
         data: std::ptr::null(),
@@ -559,8 +567,8 @@ fn test_free_from_callback() {
         on_event: Some(on_event_free),
         on_request: Some(on_request_noop),
         protect_socket: None,
-        read_packets: None,
-        write_packets: None,
+        read_packets: cfg!(windows).then_some(read_packets_noop),
+        write_packets: cfg!(windows).then_some(write_packets_noop),
         platform: OCTELIUM_PLATFORM_HOST,
         log_level: OCTELIUM_LOG_LEVEL_ERROR,
         device_name: std::ptr::null(),
@@ -593,8 +601,8 @@ fn test_free_pending_request() {
         on_event: Some(on_event_noop),
         on_request: Some(on_request_noop),
         protect_socket: None,
-        read_packets: None,
-        write_packets: None,
+        read_packets: cfg!(windows).then_some(read_packets_noop),
+        write_packets: cfg!(windows).then_some(write_packets_noop),
         platform: OCTELIUM_PLATFORM_HOST,
         log_level: OCTELIUM_LOG_LEVEL_ERROR,
         device_name: std::ptr::null(),
