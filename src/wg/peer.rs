@@ -320,11 +320,8 @@ impl Peer {
         self.queue.len()
     }
 
-    // clear_queue returns the number of the dropped packets.
-    pub fn clear_queue(&mut self) -> usize {
-        let ret = self.queue.len();
-        self.queue.clear();
-        ret
+    pub fn drop_oldest(&mut self) -> bool {
+        self.queue.pop_front().is_some()
     }
 
     pub fn retain_queue(&mut self, f: impl Fn(&[u8]) -> bool) -> usize {

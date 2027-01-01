@@ -77,9 +77,9 @@ pub struct Tunnel {
 
 impl Tunnel {
     pub fn new(cb: Callbacks, opts: Opts) -> Result<Arc<Tunnel>> {
-        let tls = quicv0::get_client_config(&opts.tls)?;
         let host = Host::new(cb, opts.log_level)?;
         let logger = Logger::new(&host);
+        let tls = logger.run(|| quicv0::get_client_config(&opts.tls))?;
 
         let profile = Profile::get();
 

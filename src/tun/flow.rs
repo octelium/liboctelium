@@ -14,6 +14,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bytes::{Buf, BytesMut};
 use tokio::sync::Notify;
@@ -27,6 +28,7 @@ use crate::stats::Stats;
 
 const READ_AHEAD: usize = 32;
 const MAX_PACKETS: usize = 512;
+const EMPTY_READ_DELAY: Duration = Duration::from_millis(10);
 
 pub struct Flow {
     host: Arc<Host>,
@@ -41,6 +43,12 @@ struct FlowQueue {
     buf: BytesMut,
     lens: VecDeque<usize>,
     is_reading: bool,
+}
+
+impl FlowQueue {
+    fn is_idle(&self) -> bool {
+        !self.is_reading && self.lens.is_empty()
+    }
 }
 
 impl Flow {
@@ -106,6 +114,10 @@ impl Flow {
             }
 
             self.readable.notified().await;
+
+            if lock(&self.queue).is_idle() {
+                tokio::time::sleep(EMPTY_READ_DELAY).await;
+            }
         }
     }
 
@@ -129,7 +141,7 @@ mod tests {
 
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
+    use std::time::Instant;
 
     use crate::host::FlowCallbacks;
     use crate::host::tests::new_flow_host;
@@ -230,6 +242,31 @@ mod tests {
 
         let ret = tokio::time::timeout(Duration::from_secs(5), reader).await;
         assert_eq!(ret.unwrap().unwrap(), [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn test_flow_empty_reads() {
+        let ctx = TestFlow::default();
+        let (_host, flow, _) = new_flow(&ctx);
+
+        let reader = tokio::spawn({
+            let flow = flow.clone();
+            async move { flow.read(&mut [0u8; PACKET_BUF_SIZE]).await }
+        });
+
+        let at = Instant::now();
+        while at.elapsed() < EMPTY_READ_DELAY * 10 {
+            flow.push(std::iter::empty());
+            tokio::task::yield_now().await;
+        }
+
+        let reads = ctx.reads.load(Ordering::SeqCst) as u32;
+        assert!(reads > 1);
+        assert!(EMPTY_READ_DELAY * (reads - 1) <= at.elapsed(), "{reads}");
+
+        flow.push([&[1u8, 2][..]].into_iter());
+        let ret = tokio::time::timeout(Duration::from_secs(5), reader).await;
+        assert_eq!(ret.unwrap().unwrap(), 2);
     }
 
     #[test]

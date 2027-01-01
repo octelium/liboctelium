@@ -695,35 +695,33 @@ impl Runner {
 
         pad(&mut pkt, self.cfg.mtu);
 
-        let is_queue_empty = peer.queue_len() == 0;
         if !peer.send(pkt, now, &mut self.out) {
             self.tun.stats().add_tx_dropped(1);
         }
 
         // The queues must not consume the memory of the whole process.
-        if is_queue_empty && peer.queue_len() > 0 {
-            self.trim_queues(slot);
+        if peer.queue_len() > 0 {
+            self.trim_queues();
         }
 
         self.push(slot).await;
     }
 
-    // trim_queues limits the number of the peers that can have queued packets.
-    fn trim_queues(&mut self, slot: usize) {
-        let max = (self.profile.packet_pool_size / self.profile.wg_queue_size).max(1);
-        let mut n = 0;
+    // trim_queues drops a packet of the longest queue if the number of the
+    // packets that are queued for all the peers exceeds its limit.
+    fn trim_queues(&mut self) {
+        let len: usize = self.peers.iter().flatten().map(|p| p.queue_len()).sum();
+        if len <= self.profile.packet_pool_size {
+            return;
+        }
 
-        for (i, peer) in self.peers.iter_mut().enumerate() {
-            let Some(peer) = peer else {
-                continue;
-            };
-
-            if i != slot && peer.queue_len() > 0 {
-                n += 1;
-                if n >= max {
-                    self.tun.stats().add_tx_dropped(peer.clear_queue() as u64);
-                }
-            }
+        let peer = self
+            .peers
+            .iter_mut()
+            .flatten()
+            .max_by_key(|p| p.queue_len());
+        if peer.is_some_and(|p| p.drop_oldest()) {
+            self.tun.stats().add_tx_dropped(1);
         }
     }
 

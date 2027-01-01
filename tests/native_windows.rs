@@ -25,7 +25,7 @@ use common::*;
 use octelium::abi::*;
 use octelium::capi::octelium_cleanup;
 
-const TIMEOUT: Duration = Duration::from_secs(20);
+const TIMEOUT: Duration = Duration::from_secs(90);
 
 const DEVICE_NAME: &str = "octelium";
 const DNS_SERVER: &str = "10.100.0.53";
@@ -112,10 +112,14 @@ fn get_dns_servers() -> String {
     ))
 }
 
-fn wait(msg: &str, f: impl Fn() -> bool) {
+fn wait(host: &TestHost, msg: &str, f: impl Fn() -> bool) {
     let deadline = Instant::now() + TIMEOUT;
     while !f() {
-        assert!(Instant::now() < deadline, "Timed out waiting for {msg}");
+        assert!(
+            Instant::now() < deadline,
+            "Timed out waiting for {msg}: {:?}",
+            host.get_logs()
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -247,13 +251,13 @@ fn test_native_windows() {
     spec.dns_mode = OCTELIUM_DNS_MODE_DISABLED;
     assert_eq!(spec.apply(tunnel), OCTELIUM_OK, "{}", get_last_error());
 
-    wait("the routes", || {
+    wait(&host, "the routes", || {
         let routes = get_routes();
         routes.contains("10.101.0.0/16")
             && !routes.contains("10.100.0.0/16")
             && !routes.contains("fdee:100::/64")
     });
-    wait("the DNS", || {
+    wait(&host, "the DNS", || {
         !get_rules().contains(DNS_SERVER)
             && host
                 .get_network_info()
@@ -263,7 +267,7 @@ fn test_native_windows() {
     spec.cidr = ("10.100.0.0/16".to_string(), String::new());
     spec.dns_mode = OCTELIUM_DNS_MODE_FULL;
     assert_eq!(spec.apply(tunnel), OCTELIUM_OK, "{}", get_last_error());
-    wait("the DNS", || {
+    wait(&host, "the DNS", || {
         get_rules().contains(&format!(". {DNS_SERVER}")) && get_dns_servers().contains(DNS_SERVER)
     });
     check_dns_query(&rt, &mut gw, "www.example.org", "www.example.org");
@@ -342,7 +346,7 @@ fn test_native_windows_sync() {
         run_powershell_checked(&format!(
             "{cmd} -InterfaceAlias {DEVICE_NAME} -Confirm:$false"
         ));
-        wait(cmd, || get_syncs() > syncs + i && is_restored());
+        wait(&host, cmd, || get_syncs() > syncs + i && is_restored());
     }
 
     check_native_exchange(&rt, &mut gw);

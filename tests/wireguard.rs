@@ -14,6 +14,7 @@
 
 mod common;
 
+use std::net::UdpSocket;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -601,6 +602,66 @@ fn test_wireguard_queued_packets() {
     });
     assert_eq!(got, kept);
     assert!(!rt.block_on(wait_gw_recv(&mut gw1, &moved, Duration::from_millis(300))));
+}
+
+#[test]
+fn test_wireguard_queue_limit() {
+    const GATEWAYS: u8 = 12;
+    const MAX_QUEUED_PACKETS: u64 = 1024;
+
+    let socks: Vec<UdpSocket> = (0..GATEWAYS)
+        .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
+        .collect();
+
+    let t = new_test_tunnel();
+    let mut spec = get_config_spec(
+        OCTELIUM_TUNNEL_MODE_WIREGUARD,
+        socks
+            .iter()
+            .enumerate()
+            .map(|(i, sock)| GatewaySpec {
+                id: format!("gw-{i}"),
+                hostname: String::new(),
+                addresses: vec!["127.0.0.1".to_string()],
+                cidrs: vec![format!("10.100.{i}.0/24")],
+                wireguard: Some((
+                    get_public_key([i as u8 + 2; 32]),
+                    sock.local_addr().unwrap().port() as i32,
+                )),
+                use_preshared_key: false,
+                quicv0: None,
+            })
+            .collect(),
+    );
+    spec.key = Some([1; 32]);
+    let revision = spec.apply_revision(t.guard.id());
+    t.host.wait_revision(revision, TIMEOUT);
+
+    let send = |n: u64| {
+        for i in 0..GATEWAYS {
+            t.tun.send(&get_ipv4_udp_packet(
+                [10, 200, 0, 2],
+                [10, 100, i, 1],
+                b"hello",
+            ));
+        }
+
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        while get_stats(t.guard.id()).tx_packets < n * u64::from(GATEWAYS) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+
+    send(1);
+    assert_eq!(get_stats(t.guard.id()).tx_dropped_packets, 0);
+
+    for i in 2..=100 {
+        send(i);
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    let st = get_stats(t.guard.id());
+    assert_eq!(st.tx_packets - st.tx_dropped_packets, MAX_QUEUED_PACKETS);
 }
 
 #[test]

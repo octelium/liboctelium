@@ -390,7 +390,9 @@ impl Host {
             },
         };
 
-        let _ = pending.tx.send(ret);
+        if pending.tx.send(ret).is_err() {
+            return Err(Error::not_found(format!("Unknown request: {id}")));
+        }
 
         result
     }
@@ -754,6 +756,40 @@ pub mod tests {
             LogLevel::Error,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn test_complete_abandoned_request() {
+        let host = new_host();
+
+        for is_abandoned in [false, true] {
+            let (tx, mut rx) = oneshot::channel();
+            lock(&host.requests).insert(
+                1,
+                PendingRequest {
+                    typ: OCTELIUM_REQUEST_GET_ACCESS_TOKEN,
+                    tx,
+                },
+            );
+            if is_abandoned {
+                rx.close();
+            }
+
+            let ret = host.complete_request(
+                1,
+                RawResponse {
+                    result: OCTELIUM_OK,
+                    message: String::new(),
+                    tun_fd: -1,
+                    access_token: Ok(Zeroizing::new("token".to_string())),
+                },
+            );
+            assert_eq!(
+                ret.err().map(|e| e.code()),
+                is_abandoned.then_some(Code::NotFound)
+            );
+            assert_eq!(rx.try_recv().is_ok(), !is_abandoned);
+        }
     }
 
     // test_close_protect_socket checks that no protect_socket call is still
