@@ -47,6 +47,11 @@ const RETRY_BACKOFF_MIN: Duration = Duration::from_secs(2);
 const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(120);
 
 const SYNC_DELAY: Duration = Duration::from_secs(1);
+const SYNC_DELAY_MAX: Duration = Duration::from_secs(60);
+const SYNC_RETRY_DELAY: Duration = Duration::from_secs(5);
+const SYNC_RESET_TIMEOUT: Duration = Duration::from_secs(300);
+
+const MAX_FAST_REPAIRS: u32 = 5;
 
 pub struct Opts {
     pub platform: PlatformMode,
@@ -130,15 +135,19 @@ impl Tunnel {
             domain: String::new(),
             net_cfg: None,
             is_stale: false,
+            is_incomplete: false,
             network_info: None,
             state: State::Idle,
             err: None,
+            degraded_err: None,
             applied: 0,
             revision: 0,
             sent: None,
             retry_at: None,
             retries: 0,
             sync_at: None,
+            repairs: 0,
+            repaired_at: None,
         };
 
         let handle = runtime.spawn(controller.run(cancel.clone()));
@@ -305,9 +314,11 @@ struct Controller {
     // The network config that is currently applied to the interface.
     net_cfg: Option<NetworkConfig>,
     is_stale: bool,
+    is_incomplete: bool,
     network_info: Option<NetworkInfo>,
     state: State,
     err: Option<Error>,
+    degraded_err: Option<Error>,
     // The revision of the last config that is applied.
     applied: u64,
     // The last applied revision that is also used by the transport.
@@ -316,6 +327,8 @@ struct Controller {
     retry_at: Option<Instant>,
     retries: u32,
     sync_at: Option<Instant>,
+    repairs: u32,
+    repaired_at: Option<Instant>,
 }
 
 impl Controller {
@@ -402,7 +415,7 @@ impl Controller {
                         None => std::future::pending().await,
                     }
                 }, if self.sync_at.is_none() => {
-                    self.sync_at = Some(Instant::now() + SYNC_DELAY);
+                    self.sync_at = Some(Instant::now() + self.get_sync_delay());
                 }
                 _ = async {
                     match self.sync_at {
@@ -411,14 +424,42 @@ impl Controller {
                     }
                 } => {
                     self.sync_at = None;
-                    if self.net_cfg.is_some() && self.platform.sync() {
-                        warn!("The tunnel interface has been modified. Applying the tunnel config again");
-                        self.is_stale = true;
-                        self.reconcile().await;
-                    }
+                    self.sync().await;
                 }
             }
         }
+    }
+
+    async fn sync(&mut self) {
+        if self.net_cfg.is_none() {
+            return;
+        }
+
+        match self.platform.sync() {
+            Ok(true) => {
+                warn!("The tunnel interface has been modified. Applying the tunnel config again");
+                self.repairs += 1;
+                self.repaired_at = Some(Instant::now());
+                self.is_stale = true;
+                self.reconcile().await;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                warn!("Could not check the tunnel interface: {err}");
+                self.sync_at = Some(Instant::now() + SYNC_RETRY_DELAY);
+            }
+        }
+    }
+
+    fn get_sync_delay(&mut self) -> Duration {
+        if self
+            .repaired_at
+            .is_some_and(|t| t.elapsed() >= SYNC_RESET_TIMEOUT)
+        {
+            self.repairs = 0;
+        }
+
+        get_sync_delay(self.repairs)
     }
 
     async fn reconcile(&mut self) {
@@ -431,8 +472,9 @@ impl Controller {
         match self.do_reconcile(&cfg).await {
             Ok(()) => {
                 self.applied = cfg.revision;
-                self.err = self.platform.get_err();
-                if let Some(err) = &self.err {
+                self.err = None;
+                self.degraded_err = self.platform.get_err();
+                if let Some(err) = &self.degraded_err {
                     warn!("The tunnel config is not completely applied: {err}");
                 }
 
@@ -481,6 +523,7 @@ impl Controller {
         self.stats.set_source(None);
         self.platform.reset();
         self.net_cfg = None;
+        self.degraded_err = None;
         self.update_network_info();
     }
 
@@ -557,6 +600,7 @@ impl Controller {
     ) -> Result<()> {
         self.is_stale = true;
         let ret = self.platform.apply(&net_cfg, mode).await;
+        self.is_incomplete = ret.is_err() && self.platform.is_native();
         if ret.is_err() {
             self.update_network_info();
         }
@@ -617,7 +661,7 @@ impl Controller {
             };
         }
 
-        if self.net_cfg.is_none() || !self.network_rx.borrow().is_available {
+        if self.net_cfg.is_none() || self.is_incomplete || !self.network_rx.borrow().is_available {
             return State::Reconnecting;
         }
 
@@ -642,7 +686,11 @@ impl Controller {
         self.stats
             .set_gateways(status.gateways, status.connected_gateways);
 
-        let err = self.err.clone().or(status.err);
+        let err = self
+            .err
+            .clone()
+            .or(status.err)
+            .or_else(|| self.degraded_err.clone());
 
         let cur = Some((self.state, err.clone(), self.revision));
         if self.sent == cur {
@@ -683,5 +731,23 @@ impl Controller {
         }
 
         debug!("Closed dev controller");
+    }
+}
+
+fn get_sync_delay(repairs: u32) -> Duration {
+    SYNC_DELAY
+        .saturating_mul(1 << repairs.saturating_sub(MAX_FAST_REPAIRS).min(16))
+        .min(SYNC_DELAY_MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_get_sync_delay() {
+        for (repairs, secs) in [(0, 1), (5, 1), (6, 2), (8, 8), (11, 60), (u32::MAX, 60)] {
+            assert_eq!(get_sync_delay(repairs), Duration::from_secs(secs));
+        }
     }
 }

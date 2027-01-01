@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -40,15 +40,20 @@ pub struct Device {
     index: u32,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 pub struct DeviceState {
     pub public_key: Option<[u8; KEY_LEN]>,
     pub peers: HashMap<[u8; KEY_LEN], PeerState>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 pub struct PeerState {
+    pub preshared_key: Zeroizing<[u8; KEY_LEN]>,
     pub endpoint: Option<SocketAddr>,
+    pub keepalive_seconds: u16,
+    pub cidrs: HashSet<IpNetwork>,
     pub handshake: Option<Duration>,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
@@ -200,6 +205,13 @@ impl DeviceState {
                     ))
                     .filter(|t| !t.is_zero());
                 }
+                WireguardPeerAttribute::PresharedKey(key) => {
+                    ret.preshared_key = Zeroizing::new(*key);
+                }
+                WireguardPeerAttribute::PersistentKeepalive(n) => ret.keepalive_seconds = *n,
+                WireguardPeerAttribute::AllowedIps(ips) => {
+                    ret.cidrs.extend(ips.iter().filter_map(parse_allowed_ip));
+                }
                 WireguardPeerAttribute::RxBytes(n) => ret.rx_bytes = *n,
                 WireguardPeerAttribute::TxBytes(n) => ret.tx_bytes = *n,
                 _ => {}
@@ -274,6 +286,19 @@ fn get_allowed_ips(cidrs: &[IpNetwork]) -> WireguardPeerAttribute {
             })
             .collect(),
     )
+}
+
+fn parse_allowed_ip(arg: &WireguardAllowedIp) -> Option<IpNetwork> {
+    let addr = arg.iter().find_map(|attr| match attr {
+        WireguardAllowedIpAttr::IpAddr(addr) => Some(*addr),
+        _ => None,
+    })?;
+    let prefix = arg.iter().find_map(|attr| match attr {
+        WireguardAllowedIpAttr::Cidr(prefix) => Some(*prefix),
+        _ => None,
+    })?;
+
+    IpNetwork::new(addr, prefix).ok()
 }
 
 fn get_body(attrs: &[WireguardAttribute]) -> Zeroizing<Vec<u8>> {
@@ -396,6 +421,7 @@ mod tests {
                     vec![
                         WireguardPeerAttribute::PresharedKey([5; KEY_LEN]),
                         WireguardPeerAttribute::Endpoint("1.2.3.4:5".parse().unwrap()),
+                        WireguardPeerAttribute::PersistentKeepalive(25),
                         handshake(10),
                         WireguardPeerAttribute::RxBytes(6),
                         WireguardPeerAttribute::TxBytes(7),
@@ -422,7 +448,12 @@ mod tests {
         assert_eq!(
             state.peers[&[1; KEY_LEN]],
             PeerState {
+                preshared_key: Zeroizing::new([5; KEY_LEN]),
                 endpoint: Some("1.2.3.4:5".parse().unwrap()),
+                keepalive_seconds: 25,
+                cidrs: ["10.0.0.0/8", "fdee::/64"]
+                    .map(|s| s.parse().unwrap())
+                    .into(),
                 handshake: Some(Duration::new(10, 5)),
                 rx_bytes: 6,
                 tx_bytes: 7,

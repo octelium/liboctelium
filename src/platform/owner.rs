@@ -43,25 +43,27 @@ impl Owner {
         })
     }
 
-    pub fn get_marker(&self) -> String {
+    pub fn get_marker(&self, id: u64) -> String {
         format!(
-            "{MARKER_PREFIX}:{}:{}:{}:{}",
+            "{MARKER_PREFIX}:{}:{}:{}:{}:{id}",
             self.boot_id, self.pid_namespace, self.pid, self.started_at
         )
     }
 
-    pub fn parse(arg: &str) -> Option<Owner> {
+    pub fn parse(arg: &str) -> Option<(Owner, u64)> {
         let fields: Vec<&str> = arg.split(':').collect();
-        let [MARKER_PREFIX, boot_id, pid_namespace, pid, started_at] = fields[..] else {
+        let [MARKER_PREFIX, boot_id, pid_namespace, pid, started_at, id] = fields[..] else {
             return None;
         };
 
-        Some(Owner {
+        let owner = Owner {
             boot_id: boot_id.to_string(),
             pid_namespace: pid_namespace.to_string(),
             pid: pid.parse().ok().filter(|pid| *pid != 0)?,
             started_at: started_at.parse().ok()?,
-        })
+        };
+
+        Some((owner, id.parse().ok()?))
     }
 
     pub fn is_running(&self) -> bool {
@@ -108,8 +110,8 @@ mod tests {
     fn test_owner() {
         let cur = Owner::current().unwrap();
         assert!(cur.is_running());
-        assert_eq!(Owner::parse(&cur.get_marker()), Some(cur.clone()));
-        assert!(cur.get_marker().len() < libc::IFNAMSIZ * 16);
+        assert_eq!(Owner::parse(&cur.get_marker(7)), Some((cur.clone(), 7)));
+        assert!(cur.get_marker(u64::MAX).len() < libc::IFNAMSIZ * 16);
 
         let mut child = std::process::Command::new("sleep")
             .arg("30")
@@ -153,15 +155,16 @@ mod tests {
         for arg in [
             "",
             "liboctelium",
-            "liboctelium:a:1:2",
-            "liboctelium:a:1:x:3",
-            "liboctelium:a:1:0:3",
-            "liboctelium:a:1:2:3:4",
-            "other:a:1:2:3",
+            "liboctelium:a:1:2:3",
+            "liboctelium:a:1:x:3:4",
+            "liboctelium:a:1:0:3:4",
+            "liboctelium:a:1:2:3:x",
+            "liboctelium:a:1:2:3:4:5",
+            "other:a:1:2:3:4",
         ] {
             assert!(Owner::parse(arg).is_none(), "{arg}");
         }
-        assert!(Owner::parse("liboctelium:a:1:2:3").is_some());
+        assert!(Owner::parse("liboctelium:a:1:2:3:4").is_some());
     }
 
     #[test]

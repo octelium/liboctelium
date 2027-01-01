@@ -71,10 +71,29 @@ pub struct OSInterface {
     luid: NET_LUID_LH,
     has_ipv4: bool,
     has_ipv6: bool,
+    ipv4_state: Option<IPInterfaceState>,
+    ipv6_state: Option<IPInterfaceState>,
     rule: Rule,
     has_rule: bool,
     watcher: Option<Watcher>,
     cancel: CancellationToken,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IPInterfaceState {
+    mtu: u32,
+    metric: u32,
+    is_automatic_metric: bool,
+}
+
+impl From<&MIB_IPINTERFACE_ROW> for IPInterfaceState {
+    fn from(arg: &MIB_IPINTERFACE_ROW) -> IPInterfaceState {
+        IPInterfaceState {
+            mtu: arg.NlMtu,
+            metric: arg.Metric,
+            is_automatic_metric: arg.UseAutomaticMetric,
+        }
+    }
 }
 
 impl OSInterface {
@@ -112,6 +131,8 @@ impl OSInterface {
             luid,
             has_ipv4: false,
             has_ipv6: false,
+            ipv4_state: None,
+            ipv6_state: None,
             rule: Rule::new(RuleStore::new())
                 .map_err(|e| Error::platform(format!("Could not create the NRPT rule: {e}")))?,
             has_rule: false,
@@ -123,8 +144,7 @@ impl OSInterface {
     }
 
     fn wait_families(&mut self, cfg: &NetworkConfig) -> Result<()> {
-        let needs_ipv4 = cfg.addresses.iter().any(|a| a.is_ipv4());
-        let needs_ipv6 = cfg.addresses.iter().any(|a| a.is_ipv6());
+        let (needs_ipv4, needs_ipv6) = get_needed_families(cfg);
         let start = Instant::now();
 
         loop {
@@ -186,7 +206,7 @@ impl OSInterface {
         Ok(ret)
     }
 
-    fn set_ip_interface(&self, family: ADDRESS_FAMILY, mtu: u32) -> io::Result<()> {
+    fn set_ip_interface(&self, family: ADDRESS_FAMILY, mtu: u32) -> io::Result<IPInterfaceState> {
         let mut row = self.get_ip_interface(family)?;
 
         if family == AF_INET {
@@ -203,7 +223,9 @@ impl OSInterface {
         row.OtherStatefulConfigurationSupported = false;
         row.DadTransmits = 0;
 
-        check_err(unsafe { SetIpInterfaceEntry(&mut row) })
+        check_err(unsafe { SetIpInterfaceEntry(&mut row) })?;
+
+        Ok((&self.get_ip_interface(family)?).into())
     }
 
     fn has_family(&self, is_ipv4: bool) -> bool {
@@ -360,16 +382,27 @@ impl Interface for OSInterface {
         &self.name
     }
 
+    fn check(&mut self, cfg: &NetworkConfig) -> Result<()> {
+        if !self.has_ipv4 && !self.has_ipv6 {
+            return Ok(());
+        }
+
+        check_families(get_needed_families(cfg), (self.has_ipv4, self.has_ipv6))
+    }
+
     fn set_up(&mut self, cfg: &NetworkConfig) -> Result<()> {
         self.wait_families(cfg)?;
 
-        for (is_enabled, family) in [(self.has_ipv4, AF_INET), (self.has_ipv6, AF_INET6)] {
-            if is_enabled {
-                self.set_ip_interface(family, cfg.mtu).map_err(|e| {
-                    Error::platform(format!("Could not set the TUN device up: {e}"))
-                })?;
-            }
-        }
+        let set = |is_enabled: bool, family: ADDRESS_FAMILY| {
+            is_enabled
+                .then(|| self.set_ip_interface(family, cfg.mtu))
+                .transpose()
+                .map_err(|e| Error::platform(format!("Could not set the TUN device up: {e}")))
+        };
+        let ipv4_state = set(self.has_ipv4, AF_INET)?;
+        let ipv6_state = set(self.has_ipv6, AF_INET6)?;
+        self.ipv4_state = ipv4_state;
+        self.ipv6_state = ipv6_state;
 
         if let Err(err) = self.disable_dns_registration() {
             debug!("Could not disable the DNS registration of the TUN device: {err}");
@@ -509,11 +542,11 @@ impl Interface for OSInterface {
     }
 
     fn is_up(&self) -> bool {
-        [(self.has_ipv4, AF_INET), (self.has_ipv6, AF_INET6)]
+        [(self.ipv4_state, AF_INET), (self.ipv6_state, AF_INET6)]
             .into_iter()
-            .all(|(is_enabled, family)| match self.get_ip_interface(family) {
-                Ok(row) => is_enabled && !row.UseAutomaticMetric,
-                Err(err) => !is_enabled || !is_not_found_err(&err),
+            .all(|(state, family)| match self.get_ip_interface(family) {
+                Ok(row) => state == Some((&row).into()),
+                Err(err) => state.is_none() || !is_not_found_err(&err),
             })
     }
 
@@ -538,7 +571,7 @@ impl Interface for OSInterface {
         let mut row = self.get_route(route);
 
         match check_err(unsafe { GetIpForwardEntry2(&mut row) }) {
-            Ok(()) => true,
+            Ok(()) => row.Metric == 0,
             Err(err) => !is_not_found_err(&err),
         }
     }
@@ -657,6 +690,13 @@ pub fn cleanup() -> Result<()> {
     }
 
     ret.map_err(|e| Error::platform(format!("Could not clean up the NRPT rules: {e}")))
+}
+
+fn get_needed_families(cfg: &NetworkConfig) -> (bool, bool) {
+    (
+        cfg.addresses.iter().any(|a| a.is_ipv4()),
+        cfg.addresses.iter().any(|a| a.is_ipv6()),
+    )
 }
 
 fn check_families(needed: (bool, bool), enabled: (bool, bool)) -> Result<()> {
@@ -831,6 +871,23 @@ mod tests {
         ] {
             let err = check_families(needed, enabled).unwrap_err();
             assert_eq!(err.code(), Code::Unsupported, "{err}");
+        }
+    }
+
+    #[test]
+    fn test_get_needed_families() {
+        for (addrs, ret) in [
+            (&["10.0.0.1/32"][..], (true, false)),
+            (&["fdee::1/128"], (false, true)),
+            (&["10.0.0.1/32", "fdee::1/128"], (true, true)),
+        ] {
+            let cfg = NetworkConfig {
+                addresses: addrs.iter().map(|a| a.parse().unwrap()).collect(),
+                routes: Vec::new(),
+                dns: None,
+                mtu: 1280,
+            };
+            assert_eq!(get_needed_families(&cfg), ret);
         }
     }
 

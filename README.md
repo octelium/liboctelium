@@ -108,7 +108,9 @@ the kernel does not support it (e.g. the `wireguard` module is not available) wh
 a TUN device. The host can enforce either of them via `implementation_mode`, which can be changed at
 any time. The DNS is set via systemd-resolved, in which case only the queries of the Cluster domains
 are sent to the Cluster DNS servers. Otherwise, `/etc/resolv.conf` is replaced until the tunnel is
-closed and the Cluster DNS servers are used for all the domains. Only one tunnel can use
+closed and the Cluster DNS servers are used for all the domains, which is reported as an error of the
+connected tunnel unless the DNS mode is `FULL`. The lines that are added to `/etc/resolv.conf` by
+another process in the meantime are restored along with its original content. Only one tunnel can use
 `/etc/resolv.conf` at a time, including those of the Octelium CLI. A WireGuard interface of the kernel
 and `/etc/resolv.conf` outlive a process that crashes, hence the host is supposed to call
 `octelium_cleanup` once it starts. It only removes the interfaces that were created by a liboctelium
@@ -132,7 +134,9 @@ by Windows itself (e.g. after a sleep). A route that already belongs to another 
 the `HOST` mode, the packets can only be exchanged via `read_packets` and `write_packets`.
 
 In the `NATIVE` mode, a DNS that cannot be configured does not prevent the tunnel from being connected.
-It is reported as an error of the connected tunnel and it is tried again.
+It is reported as an error of the connected tunnel and it is tried again. The tunnel is `RECONNECTING`
+if its addresses or its routes cannot be completely configured (e.g. a route that belongs to another
+interface) after it has been established. The rest of the config is still applied and it is tried again.
 
 ## Building
 

@@ -16,9 +16,11 @@
 //! configure the tunnel interface and the WireGuard implementation of the
 //! kernel.
 
+use std::collections::HashSet;
 use std::io;
 use std::net::IpAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::time::{Duration, Instant};
 
 use ipnetwork::IpNetwork;
 use tokio::io::Interest;
@@ -36,8 +38,9 @@ const GENL_VERSION: u8 = 1;
 
 const RECV_BUF_SIZE: usize = 32 * 1024;
 const RECV_TIMEOUT_SECONDS: libc::time_t = 5;
+const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 
-const MAX_DUMP_ATTEMPTS: usize = 3;
+const MAX_DUMP_ATTEMPTS: usize = 5;
 
 const WIREGUARD_KIND: &str = "wireguard";
 
@@ -145,6 +148,13 @@ impl Netlink {
         self.request(libc::RTM_DELLINK, 0, &get_link_body(index, 0, 0))
     }
 
+    pub fn delete_link_by_name(&mut self, name: &str) -> io::Result<()> {
+        let mut body = get_link_body(0, 0, 0);
+        put_attr(&mut body, libc::IFLA_IFNAME, &get_cstr(name));
+
+        self.request(libc::RTM_DELLINK, 0, &body)
+    }
+
     pub fn set_link_alias(&mut self, index: u32, alias: &str) -> io::Result<()> {
         let mut body = get_link_body(index, 0, 0);
         put_attr(&mut body, libc::IFLA_IFALIAS, &get_cstr(alias));
@@ -190,14 +200,14 @@ impl Netlink {
         self.request(libc::RTM_DELADDR, 0, &get_addr_body(index, addr))
     }
 
-    pub fn get_addrs(&mut self, index: u32) -> io::Result<Vec<IpNetwork>> {
-        let ret = self.dump(libc::RTM_GETADDR, &[0u8; ADDR_HDR_LEN], parse_addr)?;
+    pub fn get_addrs(&mut self, index: u32) -> io::Result<HashSet<IpNetwork>> {
+        let ret = self.dump(libc::RTM_GETADDR, &[0u8; ADDR_HDR_LEN], |payload| {
+            parse_addr(payload)
+                .filter(|(idx, _)| *idx == index)
+                .map(|(_, addr)| addr)
+        })?;
 
-        Ok(ret
-            .into_iter()
-            .filter(|(idx, _)| *idx == index)
-            .map(|(_, addr)| addr)
-            .collect())
+        Ok(ret.into_iter().collect())
     }
 
     pub fn add_route(&mut self, index: u32, dst: &IpNetwork) -> io::Result<()> {
@@ -213,15 +223,29 @@ impl Netlink {
     }
 
     pub fn get_routes(&mut self, dst: &IpNetwork) -> io::Result<Vec<Route>> {
-        let mut body = [0u8; ROUTE_HDR_LEN];
-        body[0] = get_family(&dst.ip());
-
-        let mut ret = self.dump(libc::RTM_GETROUTE, &body, parse_route)?;
-        ret.retain(|route| {
+        self.dump_routes(get_family(&dst.ip()), |route| {
             route.dst.network() == dst.network() && route.dst.prefix() == dst.prefix()
-        });
+        })
+    }
 
-        Ok(ret)
+    pub fn get_link_routes(&mut self, index: u32, is_ipv6: bool) -> io::Result<HashSet<IpNetwork>> {
+        let family = if is_ipv6 {
+            libc::AF_INET6
+        } else {
+            libc::AF_INET
+        };
+        let ret = self.dump_routes(family as u8, |route| route.index == index)?;
+
+        Ok(ret.into_iter().map(|route| route.dst).collect())
+    }
+
+    fn dump_routes(&mut self, family: u8, f: impl Fn(&Route) -> bool) -> io::Result<Vec<Route>> {
+        let mut body = [0u8; ROUTE_HDR_LEN];
+        body[0] = family;
+
+        self.dump(libc::RTM_GETROUTE, &body, |payload| {
+            parse_route(payload).filter(&f)
+        })
     }
 
     pub fn get_family_id(&mut self, name: &str) -> io::Result<u16> {
@@ -287,8 +311,7 @@ impl Netlink {
 
             match res {
                 Err(err) if is_interrupted_err(&err) && attempt < MAX_DUMP_ATTEMPTS => attempt += 1,
-                Err(err) if !is_interrupted_err(&err) => return Err(err),
-                _ => return Ok(ret),
+                res => return res.map(|_| ret),
             }
         }
     }
@@ -324,8 +347,13 @@ impl Netlink {
         let mut buf = Zeroizing::new(vec![0u8; RECV_BUF_SIZE]);
         let mut is_interrupted = false;
         let mut ret = Ok(());
+        let deadline = Instant::now() + EXCHANGE_TIMEOUT;
 
         loop {
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+
             let n = match recv(&self.fd, &mut buf) {
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 ret => ret?,
@@ -620,6 +648,11 @@ fn get_addr_body(index: u32, addr: &IpNetwork) -> Vec<u8> {
     ret.extend_from_slice(&index.to_ne_bytes());
     put_attr(&mut ret, libc::IFA_LOCAL, &get_addr_bytes(&ip));
     put_attr(&mut ret, libc::IFA_ADDRESS, &get_addr_bytes(&ip));
+    put_attr(
+        &mut ret,
+        libc::IFA_FLAGS,
+        &libc::IFA_F_NOPREFIXROUTE.to_ne_bytes(),
+    );
     ret
 }
 

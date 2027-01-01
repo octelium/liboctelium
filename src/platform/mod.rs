@@ -119,6 +119,10 @@ impl Platform {
         }
     }
 
+    pub fn is_native(&self) -> bool {
+        !matches!(self, Platform::Host(_))
+    }
+
     pub async fn apply(
         &mut self,
         cfg: &NetworkConfig,
@@ -180,9 +184,9 @@ impl Platform {
         }
     }
 
-    pub fn sync(&mut self) -> bool {
+    pub fn sync(&mut self) -> Result<bool> {
         match self {
-            Platform::Host(_) => false,
+            Platform::Host(_) => Ok(false),
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Platform::Native(p) => tokio::task::block_in_place(|| p.sync()),
         }

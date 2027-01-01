@@ -158,7 +158,9 @@ enum {
 	OCTELIUM_STATE_CONNECTED = 2,
 	// RECONNECTING means that the tunnel is established but its transport is
 	// currently unavailable (e.g. there is no underlying network or none of
-	// the Gateways is reachable). liboctelium recovers by itself.
+	// the Gateways is reachable) or that the last config could not be
+	// completely applied to the network interface in the NATIVE platform mode.
+	// liboctelium recovers by itself.
 	OCTELIUM_STATE_RECONNECTING = 3,
 	// FAILED means that the tunnel could not be established. The host can
 	// retry via octelium_tunnel_set_config.

@@ -12,13 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
+use std::convert::Infallible;
 use std::ffi::CStr;
 use std::io;
+use std::net::IpAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -39,6 +42,7 @@ use super::resolvconf::{self, RESOLV_CONF_PATH, ResolvConf};
 use crate::config::{DNSConfig, ImplementationMode, NetworkConfig};
 use crate::errors::{Error, Result};
 use crate::host::lock;
+use crate::network::get_backoff;
 use crate::stats::Counters;
 
 const DEV_TUN_PATH: &CStr = c"/dev/net/tun";
@@ -50,23 +54,35 @@ const SYSCTL_NET_PATH: &str = "/proc/sys/net";
 const WIREGUARD_FAMILY: &str = "wireguard";
 
 const RESOLVECTL_ROUTING_DOMAIN_ALL: &str = "~.";
+const RESOLVED_LINKS_PATH: &str = "/run/systemd/resolve/netif";
+const NSSWITCH_PATH: &str = "/etc/nsswitch.conf";
+const NSS_RESOLVE: &str = "resolve";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+
+const MAX_ROUTE_ATTEMPTS: usize = 3;
+
+const WATCHER_BACKOFF_MIN: Duration = Duration::from_secs(1);
+const WATCHER_BACKOFF_MAX: Duration = Duration::from_secs(60);
 
 const INOTIFY_EVENT_LEN: usize = std::mem::size_of::<libc::inotify_event>();
 const INOTIFY_BUF_SIZE: usize = 4096;
 
-static ACTIVE_LINKS: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+static LINK_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_LINKS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 
 pub struct OSInterface {
     name: String,
     index: u32,
     mtu: u32,
     has_ipv6: bool,
-    nl: Mutex<Netlink>,
+    nl: Netlink,
+    state: InterfaceState,
     has_resolved_dns: bool,
+    resolved_dns: Option<ResolvedDNS>,
     resolv_conf: ResolvConf,
-    resolv_conf_watcher: Option<Watcher>,
-    _watcher: Option<Watcher>,
+    can_retry_dns: bool,
+    dns_watcher: Option<Watcher>,
+    _watcher: Watcher,
     changes: Arc<Notify>,
     link: Option<KernelLink>,
     cancel: CancellationToken,
@@ -79,7 +95,22 @@ pub struct KernelHandle {
 }
 
 struct KernelLink {
+    id: u64,
     index: u32,
+    marker: String,
+}
+
+#[derive(Default)]
+struct InterfaceState {
+    is_up: bool,
+    addresses: HashSet<IpNetwork>,
+    routes: HashSet<IpNetwork>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ResolvedDNS {
+    servers: BTreeSet<IpAddr>,
+    domains: BTreeSet<String>,
 }
 
 struct Watcher {
@@ -119,68 +150,79 @@ impl KernelHandle {
 
 impl KernelLink {
     fn create(name: &str) -> io::Result<KernelLink> {
-        let marker = Owner::current()?.get_marker();
+        let id = LINK_ID.fetch_add(1, Ordering::Relaxed);
+        let marker = Owner::current()?.get_marker(id);
         let mut nl = Netlink::new()?;
 
         nl.create_wireguard_link(name)?;
-        let ret = KernelLink {
-            index: get_index(name)?,
-        };
-        lock(&ACTIVE_LINKS).insert(ret.index);
+        lock(&ACTIVE_LINKS).insert(id);
 
-        nl.set_link_alias(ret.index, &marker)?;
+        let index = get_index(name)
+            .and_then(|index| nl.set_link_alias(index, &marker).map(|_| index))
+            .inspect_err(|_| {
+                if let Err(err) = nl.delete_link_by_name(name) {
+                    warn!("Could not delete the WireGuard interface: {err}");
+                }
+                lock(&ACTIVE_LINKS).remove(&id);
+            })?;
+        let ret = KernelLink { id, index, marker };
+
         Netlink::new_generic()?.get_family_id(WIREGUARD_FAMILY)?;
 
         Ok(ret)
+    }
+
+    fn delete(&self) -> io::Result<()> {
+        let mut nl = Netlink::new()?;
+
+        let link = nl.get_link(self.index)?;
+        if !link.is_wireguard || link.alias != self.marker {
+            return Err(io::Error::other(format!(
+                "The interface: {} is no longer owned by the tunnel",
+                link.name
+            )));
+        }
+
+        nl.delete_link(self.index)
     }
 }
 
 impl Drop for KernelLink {
     fn drop(&mut self) {
-        let ret = Netlink::new().and_then(|mut nl| nl.delete_link(self.index));
-        if let Err(err) = ignore_not_found(ret) {
+        if let Err(err) = ignore_not_found(self.delete()) {
             warn!("Could not delete the WireGuard interface: {err}");
         }
 
-        lock(&ACTIVE_LINKS).remove(&self.index);
+        lock(&ACTIVE_LINKS).remove(&self.id);
     }
 }
 
 impl Watcher {
-    fn new_link(
-        index: u32,
-        changes: Arc<Notify>,
-        removed: CancellationToken,
-    ) -> io::Result<Watcher> {
-        let monitor = Monitor::new()?;
+    fn new_link(index: u32, changes: Arc<Notify>, removed: CancellationToken) -> Watcher {
+        let mut monitor = Monitor::new();
 
-        Ok(Watcher {
+        Watcher {
             task: tokio::spawn(async move {
-                let mut buf = Vec::new();
+                let mut attempt = 0;
 
                 loop {
-                    let is_changed = match monitor.recv(&mut buf).await {
-                        Ok(Some(ret)) => {
-                            let mut ret = ret.iter().filter(|c| c.index == index).peekable();
-                            let is_changed = ret.peek().is_some();
-                            if ret.any(|c| c.is_link_deleted) {
-                                removed.cancel();
-                            }
-                            is_changed
-                        }
-                        Ok(None) => true,
-                        Err(err) => {
-                            warn!("Could not watch the interface: {err}");
-                            return;
-                        }
-                    };
+                    let Err(err) = watch_link(monitor, index, &changes, &removed).await;
+                    attempt += 1;
 
-                    if is_changed {
-                        changes.notify_one();
-                    }
+                    warn!("Could not watch the interface: {err}");
+                    tokio::time::sleep(get_backoff(
+                        attempt,
+                        WATCHER_BACKOFF_MIN,
+                        WATCHER_BACKOFF_MAX,
+                    ))
+                    .await;
+
+                    monitor = Monitor::new();
+                    check_link_removed(index, &removed);
+                    changes.notify_one();
                 }
             }),
-        })
+        }
     }
 
     fn new_file(path: &Path, changes: Arc<Notify>) -> io::Result<Watcher> {
@@ -233,6 +275,75 @@ impl Drop for Watcher {
     }
 }
 
+async fn watch_link(
+    monitor: io::Result<Monitor>,
+    index: u32,
+    changes: &Notify,
+    removed: &CancellationToken,
+) -> io::Result<Infallible> {
+    let monitor = monitor?;
+    let mut buf = Vec::new();
+
+    loop {
+        let Some(ret) = monitor.recv(&mut buf).await? else {
+            check_link_removed(index, removed);
+            changes.notify_one();
+            continue;
+        };
+
+        let mut ret = ret.iter().filter(|c| c.index == index).peekable();
+        if ret.peek().is_none() {
+            continue;
+        }
+
+        if ret.any(|c| c.is_link_deleted) {
+            removed.cancel();
+        }
+        changes.notify_one();
+    }
+}
+
+fn check_link_removed(index: u32, removed: &CancellationToken) {
+    let ret = Netlink::new().and_then(|mut nl| nl.get_link(index));
+    if ret.is_err_and(|e| e.raw_os_error() == Some(libc::ENODEV)) {
+        removed.cancel();
+    }
+}
+
+impl ResolvedDNS {
+    fn new(dns: &DNSConfig) -> ResolvedDNS {
+        let mut domains: BTreeSet<String> = dns
+            .search_domains
+            .iter()
+            .map(|d| d.to_lowercase())
+            .collect();
+        if dns.match_all_domains {
+            domains.insert(RESOLVECTL_ROUTING_DOMAIN_ALL.to_string());
+        }
+
+        ResolvedDNS {
+            servers: dns.servers.iter().copied().collect(),
+            domains,
+        }
+    }
+
+    fn parse(servers: &str, domains: &str) -> Option<ResolvedDNS> {
+        Some(ResolvedDNS {
+            servers: get_resolvectl_values(servers)?
+                .filter_map(|s| s.parse().ok())
+                .collect(),
+            domains: get_resolvectl_values(domains)?
+                .map(|s| s.to_lowercase())
+                .collect(),
+        })
+    }
+}
+
+fn get_resolvectl_values(arg: &str) -> Option<impl Iterator<Item = &str>> {
+    let (_, ret) = arg.strip_prefix("Link ")?.split_once("):")?;
+    Some(ret.split_whitespace())
+}
+
 impl OSInterface {
     pub fn validate_name(name: &str) -> Result<()> {
         if name.is_empty() || name.len() >= libc::IFNAMSIZ || name.contains('%') {
@@ -274,23 +385,20 @@ impl OSInterface {
         let changes = Arc::new(Notify::new());
         let removed = CancellationToken::new();
 
-        let watcher = Watcher::new_link(index, changes.clone(), removed.clone())
-            .inspect_err(|e| warn!("Could not watch the interface: {e}"))
-            .ok();
-
         let ret = OSInterface {
             index,
             name,
             mtu: 0,
             has_ipv6: true,
-            nl: Mutex::new(
-                Netlink::new()
-                    .map_err(|e| Error::platform(format!("Could not open netlink: {e}")))?,
-            ),
+            nl: Netlink::new()
+                .map_err(|e| Error::platform(format!("Could not open netlink: {e}")))?,
+            state: InterfaceState::default(),
             has_resolved_dns: false,
+            resolved_dns: None,
             resolv_conf: ResolvConf::new(),
-            resolv_conf_watcher: None,
-            _watcher: watcher,
+            can_retry_dns: false,
+            dns_watcher: None,
+            _watcher: Watcher::new_link(index, changes.clone(), removed.clone()),
             changes,
             link,
             cancel,
@@ -313,8 +421,27 @@ impl OSInterface {
         ret
     }
 
-    fn run_resolvectl(&self, cmd: &str, args: &[String], cancel: &CancellationToken) -> Result<()> {
-        run_command(
+    fn get_state(&mut self) -> io::Result<InterfaceState> {
+        let link = self.nl.get_link(self.index)?;
+        let mut routes = self.nl.get_link_routes(self.index, false)?;
+        if self.has_ipv6 {
+            routes.extend(self.nl.get_link_routes(self.index, true)?);
+        }
+
+        Ok(InterfaceState {
+            is_up: link.is_up && link.mtu == self.mtu,
+            addresses: self.nl.get_addrs(self.index)?,
+            routes,
+        })
+    }
+
+    fn run_resolvectl(
+        &self,
+        cmd: &str,
+        args: &[String],
+        cancel: &CancellationToken,
+    ) -> Result<String> {
+        let ret = run_command(
             Command::new("resolvectl")
                 .arg(cmd)
                 .arg(&self.name)
@@ -323,10 +450,18 @@ impl OSInterface {
             cancel,
         )?;
 
-        Ok(())
+        Ok(ret.stdout)
     }
 
-    fn set_resolved_dns(&mut self, dns: &DNSConfig) -> Result<()> {
+    fn get_resolved_dns(&self) -> Result<ResolvedDNS> {
+        let servers = self.run_resolvectl("dns", &[], &self.cancel)?;
+        let domains = self.run_resolvectl("domain", &[], &self.cancel)?;
+
+        ResolvedDNS::parse(&servers, &domains)
+            .ok_or_else(|| Error::platform(format!("Invalid resolvectl output: {servers}")))
+    }
+
+    fn set_resolved_dns(&mut self, dns: &DNSConfig) -> Result<Option<Error>> {
         let servers: Vec<String> = dns.servers.iter().map(|s| s.to_string()).collect();
         let mut domains = dns.search_domains.clone();
         if dns.match_all_domains {
@@ -338,13 +473,42 @@ impl OSInterface {
         self.run_resolvectl("domain", &domains, &self.cancel)?;
 
         let default_route = if dns.match_all_domains { "yes" } else { "no" };
-        if let Err(err) =
-            self.run_resolvectl("default-route", &[default_route.to_string()], &self.cancel)
-        {
-            debug!("Could not set the resolvectl default-route: {err}");
+        let ret = self.run_resolvectl("default-route", &[default_route.to_string()], &self.cancel);
+
+        let resolved_dns = ResolvedDNS::new(dns);
+        match self.get_resolved_dns() {
+            Ok(cur) if cur == resolved_dns => {
+                self.resolved_dns = Some(resolved_dns);
+                self.watch_dns(&Path::new(RESOLVED_LINKS_PATH).join(self.index.to_string()));
+            }
+            ret => debug!("Could not verify the systemd-resolved config: {ret:?}"),
         }
 
-        Ok(())
+        match ret {
+            Err(err) if !dns.match_all_domains => {
+                self.can_retry_dns = true;
+                return Ok(Some(Error::platform(format!(
+                    "The DNS servers can be used for all the domains: {err}"
+                ))));
+            }
+            Err(err) => debug!("Could not set the resolvectl default-route: {err}"),
+            Ok(_) => {}
+        }
+
+        let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+        if !is_resolved_used(&read(RESOLV_CONF_PATH), &read(NSSWITCH_PATH)) {
+            return Ok(Some(Error::platform(format!(
+                "The DNS servers are set via systemd-resolved which is not used by {RESOLV_CONF_PATH}"
+            ))));
+        }
+
+        Ok(None)
+    }
+
+    fn watch_dns(&mut self, path: &Path) {
+        self.dns_watcher = Watcher::new_file(path, self.changes.clone())
+            .inspect_err(|e| warn!("Could not watch {}: {e}", path.display()))
+            .ok();
     }
 
     fn unset_resolved_dns(&mut self) -> Result<()> {
@@ -352,7 +516,8 @@ impl OSInterface {
             return Ok(());
         }
 
-        let is_removed = lock(&self.nl)
+        let is_removed = self
+            .nl
             .get_link(self.index)
             .is_err_and(|e| e.raw_os_error() == Some(libc::ENODEV));
 
@@ -363,6 +528,7 @@ impl OSInterface {
                 })?;
         }
         self.has_resolved_dns = false;
+        self.resolved_dns = None;
 
         Ok(())
     }
@@ -372,16 +538,15 @@ impl OSInterface {
             .set(dns)
             .map_err(|e| Error::platform(format!("Could not set {RESOLV_CONF_PATH}: {e}")))?;
 
-        self.resolv_conf_watcher =
-            Watcher::new_file(Path::new(RESOLV_CONF_PATH), self.changes.clone())
-                .inspect_err(|e| warn!("Could not watch {RESOLV_CONF_PATH}: {e}"))
-                .ok();
+        self.watch_dns(Path::new(RESOLV_CONF_PATH));
 
         Ok(())
     }
 }
 
 impl Interface for OSInterface {
+    const HAS_KERNEL: bool = true;
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -390,7 +555,7 @@ impl Interface for OSInterface {
         self.link.is_some()
     }
 
-    fn set_up(&mut self, cfg: &NetworkConfig) -> Result<()> {
+    fn check(&mut self, cfg: &NetworkConfig) -> Result<()> {
         self.has_ipv6 = is_ipv6_enabled(Path::new(SYSCTL_NET_PATH), &self.name);
 
         if !self.has_ipv6 && cfg.addresses.iter().any(|a| a.is_ipv6()) {
@@ -400,7 +565,11 @@ impl Interface for OSInterface {
             warn!("IPv6 is disabled on this machine. Using IPv4 only");
         }
 
-        lock(&self.nl)
+        Ok(())
+    }
+
+    fn set_up(&mut self, cfg: &NetworkConfig) -> Result<()> {
+        self.nl
             .set_link_up(self.index, cfg.mtu)
             .map_err(|e| Error::platform(format!("Could not set the interface up: {e}")))?;
         self.mtu = cfg.mtu;
@@ -413,7 +582,7 @@ impl Interface for OSInterface {
             return Ok(());
         }
 
-        lock(&self.nl)
+        self.nl
             .add_addr(self.index, addr)
             .map_err(|e| Error::platform(format!("Could not add the address: {addr}: {e}")))
     }
@@ -423,7 +592,7 @@ impl Interface for OSInterface {
             return Ok(());
         }
 
-        ignore_not_found(lock(&self.nl).delete_addr(self.index, addr))
+        ignore_not_found(self.nl.delete_addr(self.index, addr))
             .map_err(|e| Error::platform(format!("Could not delete the address: {addr}: {e}")))
     }
 
@@ -436,31 +605,37 @@ impl Interface for OSInterface {
             Error::platform(format!("Could not set route: {route}: {e}"))
         };
 
-        let mut nl = lock(&self.nl);
+        for _ in 0..MAX_ROUTE_ATTEMPTS {
+            match self.nl.add_route(self.index, route) {
+                Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
+                ret => return ret.map_err(|e| get_err(&e)),
+            }
 
-        match nl.add_route(self.index, route) {
-            Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
-            ret => return ret.map_err(|e| get_err(&e)),
+            let routes = self.nl.get_routes(route).map_err(|e| get_err(&e))?;
+            if routes.iter().any(|r| r.index == self.index) {
+                return Ok(());
+            }
+            if routes.is_empty() {
+                continue;
+            }
+
+            let devices: Vec<String> = routes
+                .iter()
+                .map(|r| {
+                    self.nl
+                        .get_link(r.index)
+                        .map(|link| link.name)
+                        .unwrap_or_else(|_| r.index.to_string())
+                })
+                .collect();
+
+            return Err(get_err(&format!(
+                "It already belongs to the device: {}",
+                devices.join(", ")
+            )));
         }
 
-        let routes = nl.get_routes(route).map_err(|e| get_err(&e))?;
-        if routes.is_empty() || routes.iter().any(|r| r.index == self.index) {
-            return Ok(());
-        }
-
-        let devices: Vec<String> = routes
-            .iter()
-            .map(|r| {
-                nl.get_link(r.index)
-                    .map(|link| link.name)
-                    .unwrap_or_else(|_| r.index.to_string())
-            })
-            .collect();
-
-        Err(get_err(&format!(
-            "It already belongs to the device: {}",
-            devices.join(", ")
-        )))
+        Err(get_err(&"It already exists but it could not be found"))
     }
 
     fn delete_route(&mut self, route: &IpNetwork) -> Result<()> {
@@ -468,36 +643,55 @@ impl Interface for OSInterface {
             return Ok(());
         }
 
-        ignore_not_found(lock(&self.nl).delete_route(self.index, route))
+        ignore_not_found(self.nl.delete_route(self.index, route))
             .map_err(|e| Error::platform(format!("Could not delete the route: {route}: {e}")))
     }
 
     fn set_dns(&mut self, dns: &DNSConfig) -> Result<Option<Error>> {
         let mut dns = dns.clone();
         dns.servers.retain(|s| s.is_ipv4() || self.has_ipv6);
+        if dns.servers.is_empty() {
+            return Err(Error::platform(
+                "The IP versions of all the DNS servers are disabled on this machine",
+            ));
+        }
 
+        self.can_retry_dns = false;
+
+        let mut reason = "It is not active".to_string();
         if is_resolved_active(&self.cancel) {
             match self.set_resolved_dns(&dns) {
-                Ok(()) => return Ok(None),
-                Err(err) => debug!("Could not set the DNS via systemd-resolved: {err}"),
+                Err(err) => reason = err.message().to_string(),
+                ret => return ret,
             }
             if let Err(err) = self.unset_resolved_dns() {
                 debug!("{err}");
             }
+            self.can_retry_dns = true;
         }
 
         if self.cancel.is_cancelled() {
             return Err(Error::platform("Setting the DNS is canceled"));
         }
 
-        warn!("systemd-resolved is not available. Using {RESOLV_CONF_PATH} for all the domains");
+        warn!("Could not use systemd-resolved: {reason}. Using {RESOLV_CONF_PATH}");
         self.set_resolv_conf(&dns)?;
 
-        Ok(None)
+        if dns.match_all_domains {
+            return Ok(None);
+        }
+
+        Ok(Some(Error::platform(format!(
+            "The DNS servers are used for all the domains since systemd-resolved is not available: {reason}"
+        ))))
+    }
+
+    fn can_retry_dns(&self) -> bool {
+        self.can_retry_dns
     }
 
     fn unset_dns(&mut self) -> Result<()> {
-        self.resolv_conf_watcher = None;
+        self.dns_watcher = None;
 
         let ret = self
             .resolv_conf
@@ -507,27 +701,32 @@ impl Interface for OSInterface {
         self.unset_resolved_dns().and(ret)
     }
 
+    fn refresh(&mut self) -> Result<()> {
+        self.has_ipv6 = is_ipv6_enabled(Path::new(SYSCTL_NET_PATH), &self.name);
+        self.state = self
+            .get_state()
+            .map_err(|e| Error::platform(format!("Could not get the interface: {e}")))?;
+
+        Ok(())
+    }
+
     fn is_up(&self) -> bool {
-        lock(&self.nl)
-            .get_link(self.index)
-            .map_or(true, |link| link.is_up && link.mtu == self.mtu)
+        self.state.is_up
     }
 
     fn has_address(&self, addr: &IpNetwork) -> bool {
-        !self.check_family(addr)
-            || lock(&self.nl)
-                .get_addrs(self.index)
-                .map_or(true, |addrs| addrs.contains(addr))
+        !self.check_family(addr) || self.state.addresses.contains(addr)
     }
 
     fn has_route(&self, route: &IpNetwork) -> bool {
-        !self.check_family(route)
-            || lock(&self.nl)
-                .get_routes(route)
-                .map_or(true, |routes| routes.iter().any(|r| r.index == self.index))
+        !self.check_family(route) || self.state.routes.contains(route)
     }
 
     fn has_dns(&self) -> bool {
+        if let Some(dns) = &self.resolved_dns {
+            return self.get_resolved_dns().map_or(true, |cur| cur == *dns);
+        }
+
         !self.resolv_conf.is_active() || self.resolv_conf.is_set()
     }
 
@@ -551,9 +750,7 @@ fn check_kernel_link<T>(
 ) -> Result<Option<T>> {
     match arg {
         Ok(ret) => Ok(Some(ret)),
-        Err(err) if err.raw_os_error() == Some(libc::EEXIST) => Err(Error::platform(format!(
-            "The interface: {name} already exists"
-        ))),
+        Err(err) if err.raw_os_error() == Some(libc::EEXIST) => Err(get_exists_err(name)),
         Err(err) if mode == ImplementationMode::Kernel => Err(Error::platform(format!(
             "The WireGuard implementation of the kernel is not available: {err}"
         ))),
@@ -564,6 +761,10 @@ fn check_kernel_link<T>(
             Ok(None)
         }
     }
+}
+
+fn get_exists_err(name: &str) -> Error {
+    Error::platform(format!("The interface: {name} already exists"))
 }
 
 pub fn cleanup() -> Result<()> {
@@ -580,12 +781,12 @@ fn cleanup_links() -> io::Result<()> {
     let mut ret = Ok(());
 
     for link in nl.get_links()? {
-        let Some(owner) = Owner::parse(&link.alias).filter(|_| link.is_wireguard) else {
+        let Some((owner, id)) = Owner::parse(&link.alias).filter(|_| link.is_wireguard) else {
             continue;
         };
 
         let is_active = if Owner::current().is_ok_and(|cur| cur == owner) {
-            lock(&ACTIVE_LINKS).contains(&link.index)
+            lock(&ACTIVE_LINKS).contains(&id)
         } else {
             owner.is_running()
         };
@@ -609,6 +810,24 @@ fn is_resolved_active(cancel: &CancellationToken) -> bool {
         cancel,
     )
     .is_ok()
+}
+
+fn is_resolved_used(resolv_conf: &str, nsswitch: &str) -> bool {
+    let has_nss_resolve = nsswitch
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("hosts:"))
+        .any(|line| line.split_whitespace().any(|s| s == NSS_RESOLVE));
+
+    let mut servers = resolv_conf
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            (fields.next()? == "nameserver").then_some(fields.next()?)
+        })
+        .filter_map(|s| s.parse::<IpAddr>().ok())
+        .peekable();
+
+    has_nss_resolve || servers.peek().is_none() || servers.any(|s| s.is_loopback())
 }
 
 fn is_ipv6_enabled(path: &Path, name: &str) -> bool {
@@ -700,13 +919,15 @@ fn create_tun(name: &str) -> Result<(OwnedFd, String)> {
     for (i, c) in name.bytes().enumerate() {
         ifr.ifr_name[i] = c as libc::c_char;
     }
-    ifr.ifr_ifru.ifru_flags = (libc::IFF_TUN | libc::IFF_NO_PI) as libc::c_short;
+    ifr.ifr_ifru.ifru_flags =
+        (libc::IFF_TUN | libc::IFF_NO_PI | libc::IFF_TUN_EXCL) as libc::c_short;
 
     if unsafe { libc::ioctl(fd.as_raw_fd(), libc::TUNSETIFF, &mut ifr) } < 0 {
-        return Err(Error::platform(format!(
-            "Could not create TUN dev: {}",
-            io::Error::last_os_error()
-        )));
+        let err = io::Error::last_os_error();
+        if get_index(name).is_ok() {
+            return Err(get_exists_err(name));
+        }
+        return Err(Error::platform(format!("Could not create TUN dev: {err}")));
     }
 
     let name = unsafe { CStr::from_ptr(ifr.ifr_name.as_ptr()) }

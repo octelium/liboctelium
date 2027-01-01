@@ -33,7 +33,7 @@ use crate::clock;
 use crate::config::get_masked;
 use crate::errors::Error;
 use crate::host::Host;
-use crate::network::NetworkState;
+use crate::network::{NetworkState, get_backoff};
 use crate::platform::KernelHandle;
 use crate::resolve::{Endpoints, Resolver};
 use crate::transport::{TransportCtx, TransportStatus, get_no_gateway_err};
@@ -43,6 +43,9 @@ const POLL_INTERVAL_MAX: Duration = Duration::from_secs(1);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 const ENDPOINT_TIMEOUT: Duration = HANDSHAKE_TIMEOUT.saturating_mul(HANDSHAKES_PER_ENDPOINT);
+
+const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(120);
+const FAST_RETRIES_PER_ENDPOINT: u32 = 2;
 
 const REKEY_MARGIN: Duration = Duration::from_secs(5);
 
@@ -62,6 +65,8 @@ pub struct Runner {
     public_key: [u8; 32],
     peers: Vec<Peer>,
     removed: HashSet<[u8; 32]>,
+    is_suspended: bool,
+    revision: u64,
     err: Option<Error>,
 
     verified_at: Duration,
@@ -72,14 +77,14 @@ pub struct Runner {
 
 struct Peer {
     cfg: PeerConfig,
-    applied: Option<(PeerConfig, Option<SocketAddr>)>,
+    applied: Option<PeerState>,
     endpoints: Endpoints,
     endpoint: Option<SocketAddr>,
-    state: PeerState,
     session_at: Option<Duration>,
     has_connected: bool,
     failing_at: Option<Duration>,
     retry_at: Option<Duration>,
+    retries: u32,
 }
 
 impl Runner {
@@ -111,6 +116,8 @@ impl Runner {
             public_key: [0; 32],
             peers: Vec::new(),
             removed: HashSet::new(),
+            is_suspended: false,
+            revision: 0,
             err: None,
             verified_at: Duration::ZERO,
             polled_at: Duration::ZERO,
@@ -146,7 +153,13 @@ impl Runner {
                     let network = self.network_rx.borrow_and_update().clone();
                     self.set_network(network).await;
                 }
-                _ = tokio::time::sleep(delay), if self.network.is_available => self.poll(),
+                _ = tokio::time::sleep(delay), if self.network.is_available || !self.is_suspended => {
+                    if self.network.is_available {
+                        self.poll();
+                    } else {
+                        self.suspend();
+                    }
+                }
             }
         }
 
@@ -169,6 +182,7 @@ impl Runner {
 
         let mut prev = std::mem::take(&mut self.peers);
         let mut resolver = Resolver::new(&self.host);
+        let mut moved = Vec::new();
 
         for peer_cfg in get_peers(&cfg) {
             let mut peer = match prev
@@ -179,21 +193,43 @@ impl Runner {
                 None => Peer::new(peer_cfg.clone()),
             };
 
+            self.removed.remove(&peer_cfg.public_key);
+
             if peer.endpoint.is_none() || peer.cfg.endpoints != peer_cfg.endpoints {
+                let endpoint = peer.endpoint;
                 peer.set_endpoints(resolver.get_endpoints(&peer_cfg.endpoints).await);
+
+                if peer.applied.is_some() && peer.endpoint != endpoint {
+                    debug!("The address of the gw has changed: {}", peer_cfg.id);
+                    if peer.is_active(now) {
+                        moved.push(self.peers.len());
+                    }
+                    peer.applied = None;
+                    self.removed.insert(peer_cfg.public_key);
+                }
             }
+
             peer.cfg = peer_cfg;
             if peer.applied.is_none() {
                 peer.reset(now);
             }
-
-            self.removed.remove(&peer.cfg.public_key);
             self.peers.push(peer);
         }
 
         self.removed.extend(prev.iter().map(|p| p.cfg.public_key));
 
+        if !self.network.is_available {
+            self.suspend();
+            return;
+        }
+
         self.apply();
+        for idx in moved {
+            if self.peers[idx].cfg.keepalive.is_none() {
+                self.peers[idx].start(now);
+                self.trigger(idx);
+            }
+        }
         self.schedule_poll();
     }
 
@@ -202,12 +238,13 @@ impl Runner {
         self.network = network;
 
         if !self.network.is_available {
-            debug!("Suspending the WireGuard engine");
+            self.suspend();
             return;
         }
 
         let now = clock::now();
-        if !is_changed && now.saturating_sub(self.verified_at) < HANDSHAKE_TIMEOUT {
+        let is_resumed = self.private_key.is_none();
+        if !is_changed && !is_resumed && now.saturating_sub(self.verified_at) < HANDSHAKE_TIMEOUT {
             return;
         }
         self.verified_at = now;
@@ -221,9 +258,9 @@ impl Runner {
 
         self.apply();
 
-        if self.peers.iter().any(|p| p.is_active(now)) {
+        if !is_resumed && self.peers.iter().any(|p| p.is_active(now)) {
             let key = self.cfg.private_key.clone();
-            self.call(|dev| dev.expire_sessions(&key));
+            let _ = self.call(|dev| dev.expire_sessions(&key));
 
             for idx in 0..self.peers.len() {
                 if self.peers[idx].is_active(now) {
@@ -236,12 +273,30 @@ impl Runner {
         self.schedule_poll();
     }
 
+    fn suspend(&mut self) {
+        debug!("Suspending the WireGuard engine");
+
+        self.private_key = None;
+        self.removed.clear();
+        for peer in &mut self.peers {
+            peer.clear();
+        }
+
+        self.is_suspended = self.is_suspended || self.call(|dev| dev.clear()).is_ok();
+        if self.is_suspended {
+            self.revision = self.cfg.revision;
+            self.err = None;
+        } else {
+            self.poll_at = clock::now() + POLL_INTERVAL_MAX;
+        }
+    }
+
     fn schedule_poll(&mut self) {
         self.poll_interval = POLL_INTERVAL_MIN;
         self.poll_at = clock::now() + POLL_INTERVAL_MIN;
     }
 
-    fn call<T>(&mut self, f: impl FnOnce(&mut Device) -> io::Result<T>) -> Option<T> {
+    fn call<T>(&mut self, f: impl FnOnce(&mut Device) -> io::Result<T>) -> io::Result<T> {
         let ret = tokio::task::block_in_place(|| {
             if self.dev.is_none() {
                 self.dev = Some(Device::open(self.handle.index())?);
@@ -253,36 +308,35 @@ impl Runner {
             }
         });
 
-        match ret {
-            Ok(ret) => Some(ret),
-            Err(err) => {
-                if err.raw_os_error() == Some(libc::ENODEV) {
-                    self.handle.set_removed();
-                }
-
-                let err = Error::platform(format!(
-                    "Could not configure the WireGuard interface: {err}"
-                ));
-                if self.err.as_ref() != Some(&err) {
-                    warn!("{err}");
-                    self.err = Some(err);
-                }
-                self.dev = None;
-
-                None
+        ret.inspect_err(|err| {
+            if err.raw_os_error() == Some(libc::ENODEV) {
+                self.handle.set_removed();
             }
-        }
+
+            let err = Error::platform(format!(
+                "Could not configure the WireGuard interface: {err}"
+            ));
+            if self.err.as_ref() != Some(&err) {
+                warn!("{err}");
+                self.err = Some(err);
+            }
+            self.dev = None;
+        })
     }
 
     fn apply(&mut self) {
-        if self.do_apply().is_some() {
+        if self.do_apply().is_ok() {
+            self.revision = self.cfg.revision;
             self.err = None;
         }
     }
 
-    fn do_apply(&mut self) -> Option<()> {
+    fn do_apply(&mut self) -> io::Result<()> {
+        let mut ret = Ok(());
+
         if self.private_key.is_none() {
             debug!("Setting the WireGuard private key");
+            self.is_suspended = false;
             let key = self.cfg.private_key.clone();
             self.call(|dev| {
                 dev.clear()?;
@@ -296,8 +350,18 @@ impl Runner {
             }
         }
 
+        for key in self.removed.clone() {
+            debug!("Removing a WireGuard gw");
+            match self.call(|dev| dev.remove_peer(&key)) {
+                Ok(()) => {
+                    self.removed.remove(&key);
+                }
+                Err(err) => ret = ret.and(ignore_peer_err(err)?),
+            }
+        }
+
         for idx in 0..self.peers.len() {
-            let peer = &self.peers[idx];
+            let peer = &mut self.peers[idx];
             let Some(update) = peer.get_update() else {
                 continue;
             };
@@ -306,19 +370,14 @@ impl Runner {
             debug!("{action} the WireGuard gw: {}", peer.cfg.id);
 
             let key = peer.cfg.public_key;
-            self.call(|dev| dev.set_peer(&key, &update))?;
-
-            let peer = &mut self.peers[idx];
-            peer.applied = Some((peer.cfg.clone(), peer.endpoint));
+            let applied = peer.applied.take().unwrap_or_default();
+            match self.call(|dev| dev.set_peer(&key, &update)) {
+                Ok(()) => self.peers[idx].set_applied(applied),
+                Err(err) => ret = ret.and(ignore_peer_err(err)?),
+            }
         }
 
-        while let Some(key) = self.removed.iter().next().copied() {
-            debug!("Removing a WireGuard gw");
-            self.call(|dev| dev.remove_peer(&key))?;
-            self.removed.remove(&key);
-        }
-
-        Some(())
+        ret
     }
 
     fn trigger(&mut self, idx: usize) {
@@ -331,7 +390,7 @@ impl Runner {
         };
 
         for keepalive in steps {
-            self.call(|dev| {
+            let _ = self.call(|dev| {
                 dev.set_peer(
                     &key,
                     &PeerUpdate {
@@ -344,7 +403,7 @@ impl Runner {
     }
 
     fn poll(&mut self) {
-        let Some(state) = self.call(|dev| dev.get_state()) else {
+        let Ok(state) = self.call(|dev| dev.get_state()) else {
             self.poll_at = clock::now() + POLL_INTERVAL_MAX;
             return;
         };
@@ -353,29 +412,33 @@ impl Runner {
         let elapsed = now.saturating_sub(self.polled_at);
         self.polled_at = now;
 
-        self.update(&state, now, elapsed);
+        self.update(state, now, elapsed);
         self.apply();
 
         let is_healthy = self.is_healthy(now);
-        for idx in 0..self.peers.len() {
-            let peer = &mut self.peers[idx];
+        let mut retried = Vec::new();
+        for (idx, peer) in self.peers.iter_mut().enumerate() {
             if peer.retry_at.is_none_or(|t| t > now) {
                 continue;
             }
 
             peer.retry(now);
-            let should_trigger = peer.cfg.keepalive.is_some() || !is_healthy;
-
-            self.apply();
-            if should_trigger {
-                self.trigger(idx);
+            if peer.cfg.keepalive.is_some() || !is_healthy {
+                retried.push(idx);
             }
+        }
+
+        if !retried.is_empty() {
+            self.apply();
+        }
+        for idx in retried {
+            self.trigger(idx);
         }
 
         self.poll_at = now + self.get_poll_interval(now);
     }
 
-    fn update(&mut self, state: &DeviceState, now: Duration, elapsed: Duration) {
+    fn update(&mut self, mut state: DeviceState, now: Duration, elapsed: Duration) {
         let wall_now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
@@ -386,7 +449,7 @@ impl Runner {
         }
 
         for peer in &mut self.peers {
-            match state.peers.get(&peer.cfg.public_key) {
+            match state.peers.remove(&peer.cfg.public_key) {
                 Some(state) => peer.update(state, now, wall_now, elapsed),
                 None if peer.applied.is_some() => {
                     debug!("The WireGuard gw has been removed: {}", peer.cfg.id);
@@ -396,14 +459,9 @@ impl Runner {
             }
         }
 
-        for key in state.peers.keys() {
-            if self.peers.iter().any(|p| p.cfg.public_key == *key) || !self.removed.insert(*key) {
-                continue;
-            }
-
-            debug!("Found an unknown WireGuard gw");
-            for (cfg, _) in self.peers.iter_mut().filter_map(|p| p.applied.as_mut()) {
-                cfg.cidrs.clear();
+        for key in state.peers.into_keys() {
+            if self.removed.insert(key) {
+                debug!("Found an unknown WireGuard gw");
             }
         }
     }
@@ -414,7 +472,8 @@ impl Runner {
             .iter()
             .any(|p| p.failing_at.is_some() && !p.is_failing(now));
 
-        if !is_waiting && self.is_reachable(now) {
+        if !is_waiting && (self.is_reachable(now) || self.peers.iter().all(|p| p.is_backing_off()))
+        {
             self.poll_interval = POLL_INTERVAL_MAX;
             return IDLE_POLL_INTERVAL;
         }
@@ -449,7 +508,7 @@ impl Runner {
         };
 
         let ret = TransportStatus {
-            revision: self.cfg.revision,
+            revision: self.revision,
             gateways: self.peers.len() as u32,
             connected_gateways: self.peers.iter().filter(|p| p.is_connected(now)).count() as u32,
             is_connected: err.is_none() && self.is_reachable(now),
@@ -479,48 +538,65 @@ impl Peer {
             applied: None,
             endpoints: Endpoints::default(),
             endpoint: None,
-            state: PeerState::default(),
             session_at: None,
             has_connected: false,
             failing_at: None,
             retry_at: None,
+            retries: 0,
         }
     }
 
-    fn reset(&mut self, now: Duration) {
+    fn clear(&mut self) {
         self.applied = None;
-        self.state = PeerState::default();
         self.session_at = None;
+        self.has_connected = false;
         self.failing_at = None;
         self.retry_at = None;
+        self.retries = 0;
+    }
+
+    fn reset(&mut self, now: Duration) {
+        self.clear();
 
         if self.cfg.keepalive.is_some() {
             self.start(now);
         }
     }
 
-    fn get_update(&self) -> Option<PeerUpdate> {
-        let get_preshared_key = || Some(self.cfg.preshared_key.clone().unwrap_or_default());
+    fn set_applied(&mut self, prev: PeerState) {
+        self.applied = Some(PeerState {
+            preshared_key: self.cfg.preshared_key.clone().unwrap_or_default(),
+            endpoint: self.endpoint,
+            keepalive_seconds: self.cfg.get_keepalive_seconds(),
+            cidrs: self.cfg.cidrs.iter().copied().collect(),
+            ..prev
+        });
+    }
 
-        let Some((cfg, endpoint)) = &self.applied else {
+    fn get_update(&self) -> Option<PeerUpdate> {
+        let preshared_key = self.cfg.preshared_key.clone().unwrap_or_default();
+        let keepalive_seconds = self.cfg.get_keepalive_seconds();
+
+        let Some(cur) = &self.applied else {
             return Some(PeerUpdate {
                 is_new: true,
-                preshared_key: get_preshared_key(),
+                preshared_key: Some(preshared_key),
                 endpoint: self.endpoint,
-                keepalive_seconds: Some(self.cfg.get_keepalive_seconds()),
+                keepalive_seconds: Some(keepalive_seconds),
                 cidrs: Some(self.cfg.cidrs.clone()),
             });
         };
 
+        let has_cidrs = cur.cidrs.len() == self.cfg.cidrs.len()
+            && self.cfg.cidrs.iter().all(|c| cur.cidrs.contains(c));
+
         let ret = PeerUpdate {
             is_new: false,
-            preshared_key: (cfg.preshared_key != self.cfg.preshared_key)
-                .then(get_preshared_key)
-                .flatten(),
-            endpoint: self.endpoint.filter(|_| *endpoint != self.endpoint),
-            keepalive_seconds: (cfg.keepalive != self.cfg.keepalive)
-                .then(|| self.cfg.get_keepalive_seconds()),
-            cidrs: (cfg.cidrs != self.cfg.cidrs).then(|| self.cfg.cidrs.clone()),
+            preshared_key: (cur.preshared_key != preshared_key).then_some(preshared_key),
+            endpoint: self.endpoint.filter(|_| cur.endpoint != self.endpoint),
+            keepalive_seconds: (cur.keepalive_seconds != keepalive_seconds)
+                .then_some(keepalive_seconds),
+            cidrs: (!has_cidrs).then(|| self.cfg.cidrs.clone()),
         };
 
         let is_changed = ret.preshared_key.is_some()
@@ -543,12 +619,34 @@ impl Peer {
     }
 
     fn start(&mut self, now: Duration) {
-        self.failing_at = Some(now + FAILING_TIMEOUT);
+        self.failing_at.get_or_insert(now + FAILING_TIMEOUT);
         self.retry_at = Some(now + ENDPOINT_TIMEOUT);
+        self.retries = 0;
+    }
+
+    fn get_fast_retries(&self) -> u32 {
+        (self.endpoints.addrs.len().max(1) as u32).saturating_mul(FAST_RETRIES_PER_ENDPOINT)
+    }
+
+    fn is_backing_off(&self) -> bool {
+        self.retries > self.get_fast_retries()
+    }
+
+    fn get_retry_delay(&self) -> Duration {
+        if !self.is_backing_off() {
+            return ENDPOINT_TIMEOUT;
+        }
+
+        get_backoff(
+            self.retries - self.get_fast_retries() + 1,
+            ENDPOINT_TIMEOUT,
+            RETRY_BACKOFF_MAX,
+        )
     }
 
     fn retry(&mut self, now: Duration) {
-        self.retry_at = Some(now + ENDPOINT_TIMEOUT);
+        self.retries += 1;
+        self.retry_at = Some(now + self.get_retry_delay());
 
         let addrs = &self.endpoints.addrs;
         let idx = addrs
@@ -564,23 +662,27 @@ impl Peer {
         }
     }
 
-    fn update(&mut self, state: &PeerState, now: Duration, wall_now: Duration, elapsed: Duration) {
-        let prev = std::mem::replace(&mut self.state, *state);
+    fn update(&mut self, state: PeerState, now: Duration, wall_now: Duration, elapsed: Duration) {
+        let Some(prev) = self.applied.take() else {
+            return;
+        };
+        let handshake = state.handshake;
 
-        if state.endpoint.is_some()
-            && let Some((_, endpoint)) = &mut self.applied
-            && *endpoint != state.endpoint
-        {
+        if state.endpoint.is_some() && prev.endpoint != state.endpoint {
             debug!("The gw: {} is now at: {:?}", self.cfg.id, state.endpoint);
-            *endpoint = state.endpoint;
             self.endpoint = state.endpoint;
         }
 
         let is_received = state.rx_bytes > prev.rx_bytes;
-        let is_sent = state.tx_bytes > prev.tx_bytes.saturating_add(KEEPALIVE_PACKET_LEN);
+        let is_sent = state.tx_bytes
+            > prev
+                .tx_bytes
+                .saturating_add(self.get_keepalive_len(elapsed));
 
-        if let Some(handshake) = state.handshake
-            && prev.handshake != state.handshake
+        self.applied = Some(state);
+
+        if let Some(handshake) = handshake
+            && prev.handshake != Some(handshake)
         {
             debug!(
                 "Completed the WireGuard handshake of the gw: {}",
@@ -605,6 +707,16 @@ impl Peer {
 
         self.failing_at = None;
         self.retry_at = None;
+        self.retries = 0;
+    }
+
+    fn get_keepalive_len(&self, elapsed: Duration) -> u64 {
+        let n = match self.cfg.get_keepalive_seconds() {
+            0 => 1,
+            keepalive => elapsed.as_secs() / u64::from(keepalive) + 1,
+        };
+
+        KEEPALIVE_PACKET_LEN * n
     }
 
     fn is_overdue(&self, now: Duration) -> bool {
@@ -633,6 +745,13 @@ impl Peer {
 
     fn is_active(&self, now: Duration) -> bool {
         self.cfg.keepalive.is_some() || self.is_connected(now) || self.failing_at.is_some()
+    }
+}
+
+fn ignore_peer_err(err: io::Error) -> io::Result<io::Result<()>> {
+    match err.raw_os_error() {
+        Some(libc::EINVAL | libc::ENOMEM | libc::EAFNOSUPPORT | libc::EMSGSIZE) => Ok(Err(err)),
+        _ => Err(err),
     }
 }
 
@@ -684,13 +803,10 @@ mod tests {
             let cfg = get_peer_config(keepalive);
             let mut peer = Peer::new(cfg.clone());
             peer.set_endpoints(Endpoints::new(cfg.endpoints.clone(), 2));
-            peer.applied = Some((cfg, peer.endpoint));
+            peer.set_applied(PeerState::default());
 
             TestPeer {
-                state: PeerState {
-                    endpoint: peer.endpoint,
-                    ..Default::default()
-                },
+                state: peer.applied.clone().unwrap(),
                 peer,
                 now: Duration::from_secs(1000),
                 polled_at: Duration::from_secs(1000),
@@ -702,7 +818,7 @@ mod tests {
             let (now, wall_now) = (self.now, self.now + Duration::from_secs(1_000_000));
             f(&mut self.state, wall_now);
             self.peer
-                .update(&self.state, now, wall_now, now - self.polled_at);
+                .update(self.state.clone(), now, wall_now, now - self.polled_at);
             self.polled_at = now;
         }
 
@@ -771,6 +887,10 @@ mod tests {
 
             t.poll(5, |s, _| s.tx_bytes += KEEPALIVE_PACKET_LEN);
             assert!(t.peer.failing_at.is_none());
+            t.poll(60, |s, _| {
+                s.tx_bytes += keepalive.map_or(1, |_| 3) * KEEPALIVE_PACKET_LEN;
+            });
+            assert!(t.peer.failing_at.is_none());
 
             t.poll(5, |s, _| {
                 s.tx_bytes += 1000;
@@ -826,6 +946,7 @@ mod tests {
         let addrs = t.peer.cfg.endpoints.clone();
         assert!(t.peer.get_update().is_none());
 
+        t.peer.start(t.now);
         for idx in [1, 0, 1] {
             t.peer.retry(t.now);
             assert_eq!(t.peer.endpoint, Some(addrs[idx]));
@@ -846,6 +967,90 @@ mod tests {
         t.peer.retry(t.now);
         t.peer.set_endpoints(Endpoints::new(addrs.clone(), 1));
         assert_eq!(t.peer.endpoint, Some(addrs[0]));
+    }
+
+    #[test]
+    fn test_peer_retry_backoff() {
+        let mut t = TestPeer::new(Some(KEEPALIVE));
+        t.peer.start(t.now);
+
+        let mut get_delay = || {
+            t.peer.retry(t.now);
+            (t.peer.retry_at.unwrap() - t.now, t.peer.is_backing_off())
+        };
+        for _ in 0..4 {
+            assert_eq!(get_delay(), (ENDPOINT_TIMEOUT, false));
+        }
+        for secs in [21, 43, 86, 120, 120] {
+            let (delay, is_backing_off) = get_delay();
+            assert!(is_backing_off);
+            assert!(delay >= Duration::from_secs(secs), "{delay:?}");
+            assert!(delay < Duration::from_secs(secs + 2) * 3 / 2, "{delay:?}");
+        }
+
+        t.peer.start(t.now);
+        assert!(!t.peer.is_backing_off());
+        for _ in 0..8 {
+            t.peer.retry(t.now);
+        }
+        t.connect();
+        assert!(!t.peer.is_backing_off());
+    }
+
+    #[test]
+    fn test_peer_reset() {
+        let mut t = TestPeer::new(Some(KEEPALIVE));
+        t.connect();
+
+        t.peer.start(t.now);
+        t.poll(15, |_, _| {});
+        assert!(!t.peer.is_healthy(t.now));
+        t.peer.start(t.now);
+        assert!(!t.peer.is_healthy(t.now));
+        t.connect();
+
+        t.peer.reset(t.now);
+        assert!(!t.peer.is_connected(t.now));
+        assert!(!t.peer.is_healthy(t.now));
+        assert!(t.peer.is_active(t.now));
+        assert!(t.peer.get_update().unwrap().is_new);
+
+        t.peer.clear();
+        assert!(t.peer.failing_at.is_none());
+
+        t.poll(1, |s, wall_now| s.handshake = Some(wall_now));
+        assert!(!t.peer.is_healthy(t.now));
+    }
+
+    #[test]
+    fn test_peer_drift() {
+        let mut t = TestPeer::new(Some(KEEPALIVE));
+        t.poll(1, |_, _| {});
+        assert!(t.peer.get_update().is_none());
+
+        t.poll(1, |s, _| {
+            s.cidrs = ["10.1.0.0/16", "10.2.0.0/16"]
+                .map(|s| s.parse().unwrap())
+                .into();
+        });
+        let update = t.peer.get_update().unwrap();
+        assert_eq!(update.cidrs, Some(t.peer.cfg.cidrs.clone()));
+        assert!(update.keepalive_seconds.is_none() && update.preshared_key.is_none());
+
+        t.poll(1, |s, _| {
+            s.cidrs = ["10.2.0.0/16".parse().unwrap()].into();
+            s.keepalive_seconds = 0;
+            s.preshared_key = Zeroizing::new([3; 32]);
+        });
+        let update = t.peer.get_update().unwrap();
+        assert_eq!(update.cidrs, Some(t.peer.cfg.cidrs.clone()));
+        assert_eq!(update.keepalive_seconds, Some(30));
+        assert_eq!(update.preshared_key, Some(Zeroizing::new([0; 32])));
+        assert!(update.endpoint.is_none());
+
+        let prev = t.peer.applied.take().unwrap();
+        t.peer.set_applied(prev);
+        assert!(t.peer.get_update().is_none());
     }
 
     #[test]
@@ -870,7 +1075,7 @@ mod tests {
         assert_eq!(update.keepalive_seconds, Some(30));
         assert_eq!(update.endpoint, t.peer.endpoint);
 
-        t.peer.applied = Some((t.peer.cfg.clone(), t.peer.endpoint));
+        t.peer.set_applied(PeerState::default());
         assert!(t.peer.get_update().is_none());
         t.peer.cfg.preshared_key = None;
         let update = t.peer.get_update().unwrap();

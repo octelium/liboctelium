@@ -276,7 +276,11 @@ fn test_quicv0() {
         [10, 100, 1, 1],
         b"after network change",
     );
-    assert!(host.protected.lock().unwrap().len() > protected);
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while host.protected.lock().unwrap().len() <= protected {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     // The packets of the largest MTU fit within the datagrams.
     check_exchange(&rt, &tun, &mut gw1, [10, 100, 1, 1], &[7; 1252]);

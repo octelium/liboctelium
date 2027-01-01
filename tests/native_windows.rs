@@ -88,6 +88,12 @@ fn get_routes() -> String {
     ))
 }
 
+fn get_route_metric(prefix: &str) -> String {
+    run_powershell(&format!(
+        "(Get-NetRoute -InterfaceAlias {DEVICE_NAME} -DestinationPrefix {prefix}).RouteMetric"
+    ))
+}
+
 fn get_route_interface(dst: &str) -> String {
     run_powershell(&format!(
         "(Find-NetRoute -RemoteIPAddress {dst} | Select-Object -First 1).InterfaceAlias"
@@ -321,6 +327,14 @@ fn test_native_windows_sync() {
         ("Remove-NetIPAddress -IPAddress 10.200.0.2", || {
             get_addresses().contains("10.200.0.2/32")
         }),
+        (
+            "Set-NetIPInterface -AddressFamily IPv4 -NlMtuBytes 1400",
+            || get_mtu("IPv4") == "1300",
+        ),
+        (
+            "Set-NetRoute -DestinationPrefix 10.100.0.0/16 -RouteMetric 50",
+            || get_route_metric("10.100.0.0/16") == "0",
+        ),
     ]
     .into_iter()
     .enumerate()
