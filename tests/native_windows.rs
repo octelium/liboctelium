@@ -332,7 +332,7 @@ fn test_native_windows_sync() {
             get_addresses().contains("10.200.0.2/32")
         }),
         (
-            "Set-NetIPInterface -AddressFamily IPv4 -NlMtuBytes 1400",
+            "Set-NetIPInterface -AddressFamily IPv4 -NlMtuBytes 1400 -InterfaceMetric 50",
             || get_mtu("IPv4") == "1300",
         ),
         (
