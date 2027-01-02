@@ -1,0 +1,48 @@
+name: Test Windows signing
+
+permissions: {}
+
+on:
+  workflow_dispatch:
+
+jobs:
+  package-windows:
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/package-windows.yaml
+    secrets: inherit
+
+  test:
+    name: Test the signed library on Windows ${{ matrix.arch }}
+    needs: package-windows
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            arch: amd64
+          - runner: windows-11-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: release-windows-${{ matrix.arch }}
+          path: signed
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: unsigned-windows-${{ matrix.arch }}
+          path: unsigned
+      - name: Test the signed library
+        shell: pwsh
+        env:
+          WINDOWS_PUBLISHER_NAME: ${{ vars.WINDOWS_PUBLISHER_NAME }}
+          AZURE_SIGNING_PROFILE_EKU: ${{ vars.AZURE_SIGNING_PROFILE_EKU }}
+        run: .github/scripts/windows/test-signed-library.ps1 -Arch "${{ matrix.arch }}"

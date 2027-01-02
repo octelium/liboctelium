@@ -1,0 +1,73 @@
+name: Release
+
+permissions: {}
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Validate the version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --no-deps --locked --format-version 1 | jq -er '.packages[] | select(.name == "liboctelium") | .version')"
+          [[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
+          [[ "$GITHUB_REF_NAME" == "v$version" ]]
+
+  test:
+    needs: validate
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yaml
+
+  package-windows:
+    needs: test
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/package-windows.yaml
+    secrets: inherit
+
+  publish:
+    needs: package-windows
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          pattern: release-windows-*
+          path: release-files
+          merge-multiple: true
+      - name: Generate the checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-files
+          sha256sum *.zip > SHA256SUMS
+      - id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-checksums: release-files/SHA256SUMS
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ATTESTATION_BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp "$ATTESTATION_BUNDLE" release-files/release-attestation.json
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "$GITHUB_REF_NAME" release-files/*

@@ -187,10 +187,18 @@ cargo test --test native_windows -- --ignored --test-threads=1
 
 ## Releasing
 
-The tag must match the package version in `Cargo.toml` and `Cargo.lock`. For the first release,
-tag the reviewed commit `v0.6.0`. Pushing the tag runs the Linux, macOS and Windows checks and
-publishes a GitHub source release once they pass. The clients build the library from that source with the
-locked dependencies and the C header from the same revision.
+The tag must match the package version in `Cargo.toml` and `Cargo.lock`. Pushing the tag triggers
+`release.yaml`, which runs the Linux, macOS and Windows checks, signs `octelium.dll` and publishes a
+GitHub release once they pass.
+
+The release includes `liboctelium-windows-amd64.zip` and `liboctelium-windows-arm64.zip`, each of
+which contains a signed `octelium.dll`, along with their checksums and their provenance. The Windows
+releases of Octelium Desktop bundle that library as is. The other clients build the library from the
+source of the latest release with the locked dependencies and the C header from the same revision.
+
+The library is signed via Azure Artifact Signing in the `windows-signing` environment of the
+repository, which is only available to the `main` branch and the release tags. Run the
+`Test Windows signing` workflow in order to sign and verify the library without releasing it.
 
 ## License
 
